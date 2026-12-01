@@ -46,11 +46,10 @@ docker ps
 `bosun up` is safe to re-run, so if something drifts after a Windows update or a
 WSL reset, run it again.
 
-To pin a version (PowerShell; the release process keeps this at the latest
-release):
+To pin a version:
 
-```powershell
-$bosun_version = "0.3.0"; pixi global install bosun --git https://github.com/Krande/bosun --tag "v$bosun_version"
+```console
+pixi global install bosun --git https://github.com/Krande/bosun --tag v0.3.0
 ```
 
 To skip the prompt entirely:
