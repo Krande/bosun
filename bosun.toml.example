@@ -5,7 +5,10 @@
 # Resolution order, most-specific first:
 #     CLI flag  ->  env var (BOSUN_*)  ->  bosun.toml  ->  built-in default
 #
-# bosun looks for ./bosun.toml, or $BOSUN_TOML, or whatever -c points at.
+# bosun reads the first of: whatever -c points at, $BOSUN_TOML, ./bosun.toml,
+# then the per-user file (%APPDATA%\bosun\bosun.toml on Windows,
+# ~/.config/bosun/bosun.toml elsewhere). `bosun kube setup --provider` writes
+# its choice into that same file, or the per-user one when there is none.
 # Check what a given config actually resolves to with:  bosun config
 
 [distro]

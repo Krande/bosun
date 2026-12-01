@@ -237,11 +237,37 @@ class ProviderTools:
         apt_update(self.wsl, self.cfg, self.log)
 
     def ensure_installed(self, apt_install, apt_update) -> None:
-        if not self.installed() and self.provider.apt_source is not None:
+        if self.installed():
+            self.log(f"{self.provider.cli} already installed")
+        elif self.provider.apt_source is not None:
             self.add_repository(apt_update)
             apt_install(self.wsl, self.cfg, list(self.provider.apt_source.packages), self.log)
         else:
-            self.log(f"{self.provider.cli} already installed")
+            self.log(f"warning: bosun has no install recipe for {self.provider.cli}")
+
+    def ensure_extra_tools(self, apt_install) -> list[str]:
+        """Install the provider's extra tools that are missing and have a recipe.
+
+        Idempotent: a tool already on PATH is left alone. Returns the tools
+        still missing afterwards — those with no recipe. Under --dry-run the
+        install scripts are printed rather than run, so a tool installed here
+        is not re-probed.
+        """
+        still_missing: list[str] = []
+        for tool in self.missing_tools():
+            installer = self.provider.installer_for(tool)
+            if installer is None:
+                still_missing.append(tool)
+                continue
+            self.log(f"installing {tool}")
+            if installer.packages:
+                apt_install(self.wsl, self.cfg, list(installer.packages), self.log)
+            res = self.wsl.sh(installer.script, user="root", timeout=600)
+            if not res.ok:
+                raise BosunError(f"could not install {tool}:\n{(res.stderr or res.out).strip()}")
+            if res.out.strip():
+                self.log(res.out.strip())
+        return still_missing
 
     def fix_credential_ownership(self, user: str) -> None:
         """Hand the credential directories back to the Linux user.

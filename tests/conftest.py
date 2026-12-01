@@ -66,6 +66,21 @@ def endpoint_reachable(monkeypatch):
 
 
 @pytest.fixture(autouse=True)
+def isolated_config(monkeypatch, tmp_path):
+    """Keep every test away from the developer's own bosun.toml.
+
+    bosun reads ./bosun.toml and a per-user file, and ``kube setup --provider``
+    writes the latter. Pointing the user config directory and the working
+    directory at a fresh temp dir means no test reads or rewrites a real one.
+    """
+    home = tmp_path / "userconfig"
+    monkeypatch.setenv("APPDATA", str(home))
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(home))
+    monkeypatch.delenv("BOSUN_TOML", raising=False)
+    monkeypatch.chdir(tmp_path)
+
+
+@pytest.fixture(autouse=True)
 def logon_registry(monkeypatch):
     """Keep every test out of the real Windows registry.
 

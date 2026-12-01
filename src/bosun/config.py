@@ -15,7 +15,9 @@ all settings, not constants, precisely so the defaults can be shipped publicly.
 
 from __future__ import annotations
 
+import json
 import os
+import re
 import tomllib
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -156,20 +158,134 @@ def deep_merge(base: dict, over: dict) -> dict:
     return out
 
 
+def user_config_file() -> Path:
+    """The per-user bosun.toml: found from any directory, and where choices persist.
+
+    ``%APPDATA%\\bosun\\bosun.toml`` on Windows, else
+    ``$XDG_CONFIG_HOME/bosun/bosun.toml`` (default ``~/.config``).
+    """
+    if os.name == "nt" and os.environ.get("APPDATA"):
+        base = Path(os.environ["APPDATA"])
+    else:
+        base = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config")
+    return base / "bosun" / DEFAULT_CONFIG_FILE
+
+
+def config_file(path: str | None = None) -> Path | None:
+    """The one file :func:`load_toml` reads, or None when there is none.
+
+    Order: explicit ``path``, ``$BOSUN_TOML``, ``./bosun.toml``, then the
+    per-user file. The first that applies wins; files are not merged.
+    """
+    if path:
+        return Path(path)
+    if os.environ.get(CONFIG_ENV):
+        return Path(os.environ[CONFIG_ENV])
+    local = Path(DEFAULT_CONFIG_FILE)
+    if local.is_file():
+        return local
+    user = user_config_file()
+    return user if user.is_file() else None
+
+
 def load_toml(path: str | None = None) -> dict:
-    """Load bosun.toml. Order: explicit ``path``, ``$BOSUN_TOML``, ``./bosun.toml``.
+    """Load bosun.toml from :func:`config_file`.
 
     Returns ``{}`` when no file is found — the built-in defaults are a complete,
     working configuration on their own.
     """
-    candidate = path or os.environ.get(CONFIG_ENV) or DEFAULT_CONFIG_FILE
-    p = Path(candidate)
-    if not p.is_file():
+    p = config_file(path)
+    if p is None or not p.is_file():
         if path:  # explicitly asked for, so its absence is an error
             raise ConfigError(f"config file not found: {p}")
         return {}
     with p.open("rb") as fh:
         return tomllib.load(fh)
+
+
+def _toml_value(value: Any) -> str:
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    if isinstance(value, int):
+        return str(value)
+    if isinstance(value, str):
+        # A JSON string is a valid TOML basic string.
+        return json.dumps(value, ensure_ascii=False)
+    raise TypeError(f"cannot write {type(value).__name__} to bosun.toml")
+
+
+_HEADER = re.compile(r"^\s*\[\s*([A-Za-z0-9_.-]+)\s*\]\s*(#.*)?$")
+
+
+def set_values(text: str, section: str, values: dict[str, Any]) -> str:
+    """Set ``[section]`` keys in TOML ``text``, leaving everything else alone.
+
+    A line edit rather than a parse-and-dump: bosun has no TOML writer (it has
+    no runtime dependencies at all), and re-serialising would drop the
+    comments that make a hand-written config readable. Existing ``key = ...``
+    lines in the section are replaced in place; missing keys are appended to
+    the section, and a missing section to the file.
+    """
+    lines = text.splitlines()
+    start = next(
+        (i for i, line in enumerate(lines) if (m := _HEADER.match(line)) and m.group(1) == section),
+        None,
+    )
+    pending = dict(values)
+
+    if start is None:
+        while lines and not lines[-1].strip():
+            lines.pop()
+        if lines:
+            lines.append("")
+        lines.append(f"[{section}]")
+        lines += [f"{k} = {_toml_value(v)}" for k, v in pending.items()]
+    else:
+        end = next(
+            (i for i in range(start + 1, len(lines)) if lines[i].lstrip().startswith("[")),
+            len(lines),
+        )
+        for i in range(start + 1, end):
+            key = lines[i].split("=", 1)[0].strip()
+            if "=" in lines[i] and key in pending:
+                lines[i] = f"{key} = {_toml_value(pending.pop(key))}"
+        # Append after the section's last non-blank line, so the blank line
+        # separating it from the next section stays where it was.
+        insert = end
+        while insert > start + 1 and not lines[insert - 1].strip():
+            insert -= 1
+        lines[insert:insert] = [f"{k} = {_toml_value(v)}" for k, v in pending.items()]
+
+    out = "\n".join(lines) + "\n"
+    # Refuse to write anything that does not read back as intended, e.g. when
+    # the section is also spelled as dotted keys or an inline table elsewhere.
+    try:
+        parsed = tomllib.loads(out).get(section, {})
+    except tomllib.TOMLDecodeError as exc:
+        raise ConfigError(f"could not update [{section}] without breaking the file: {exc}") from exc
+    if any(parsed.get(k) != v for k, v in values.items()):
+        raise ConfigError(f"could not update [{section}] in place; edit the file by hand")
+    return out
+
+
+def persist(path: Path, section: str, values: dict[str, Any]) -> bool:
+    """Write ``values`` into ``[section]`` of ``path``. Returns True if it changed.
+
+    Creates the file (and its directory) when missing; otherwise edits only the
+    named keys, keeping every other setting and comment.
+    """
+    old = path.read_text(encoding="utf-8") if path.is_file() else ""
+    if old:
+        try:
+            current = tomllib.loads(old).get(section, {})
+        except tomllib.TOMLDecodeError as exc:
+            raise ConfigError(f"{path} is not valid TOML: {exc}") from exc
+        if all(current.get(k) == v for k, v in values.items()):
+            return False
+    new = set_values(old, section, values)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(new, encoding="utf-8", newline="\n")
+    return True
 
 
 def _cast(raw: str, kind: str) -> Any:
