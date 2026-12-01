@@ -12,7 +12,9 @@
 
    `commit.descriptions[0]` for the bullet. The parser puts the subject there
    with the `feat:`/`fix:` prefix already stripped, which is what you want when
-   the type is the section heading directly above it.
+   the type is the section heading directly above it. semantic-release 10 also
+   strips the squash merge's trailing `(#N)` from it into
+   `commit.linked_merge_request`, so that is appended back.
 
    The RAW message for the body, not `descriptions[1:]`. Those are built by
    parse_paragraphs(), which does `paragraph.replace("\n", " ")` — it collapses
@@ -31,7 +33,7 @@
 #}
 {%- macro entry(commit) -%}
 {%- set body = commit.message.partition("\n")[2] | trim -%}
-* {{ commit.descriptions[0] | trim }} ([`{{ commit.short_hash }}`]({{ commit.hexsha | commit_hash_url }}))
+* {{ commit.descriptions[0] | trim }}{% if commit.linked_merge_request %} ({{ commit.linked_merge_request }}){% endif %} ([`{{ commit.short_hash }}`]({{ commit.hexsha | commit_hash_url }}))
 {% if body %}
 <details><summary>Details</summary>
 
