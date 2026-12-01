@@ -40,18 +40,13 @@ version_toml = ["pyproject.toml:project.version"]
 version_variables = [
     "src/bosun/__init__.py:__version__",
     # The README's "To pin a version" command. deputy pins python-semantic-release
-    # 8.5.1, which has no tag-format declaration (`:tf` came later). It builds
-    #
-    #     (?x)<variable>\s*(:=|[:=])\s*(?P<quote>['"])(?P<version>...)(?P=quote)
-    #
-    # so it only rewrites a quoted bare version after `=` or `:`, never an
-    # unquoted `--tag vX.Y.Z`. The variable is spliced into that verbose-mode
-    # pattern unescaped, so this one brings its own `version` group and ends in
-    # `#`, which comments out the quoted tail. Only the digits are swapped.
-    # This leans on 8.5.1's pattern construction, so revisit it (for `:tf`) when
-    # deputy moves to a newer semantic-release; tests/test_readme.py fails the
-    # first PR after a release that left the README pin behind.
-    'README.md:--tag\ v(?P<version>[0-9]+\.[0-9]+\.[0-9]+)\b#',
+    # 8.5.1, which has no tag-format declaration (`:tf` came later) and only
+    # rewrites a quoted bare version after `=` or `:` -- never `--tag vX.Y.Z`.
+    # So the README sets `$bosun_version = "X.Y.Z"` and passes `--tag
+    # "v$bosun_version"`; this entry rewrites the assignment. If deputy moves to
+    # a semantic-release with `:tf`, the command can go back to a literal tag.
+    # tests/test_readme.py keeps the README pin equal to project.version.
+    "README.md:bosun_version",
 ]
 
 # Merges here are squashed with the pull request body as the commit body, so a
