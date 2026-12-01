@@ -33,10 +33,18 @@ marker = "<!-- DEPUTY_PR_BOT -->"
 # default_label = "release-skip"
 
 [release]
-# bosun keeps its version in two places, kept in lockstep: the packaging source
-# (pyproject) and the importable __version__. semantic-release bumps both.
+# bosun keeps its version in three places, kept in lockstep: the packaging
+# source (pyproject), the importable __version__, and the README's pinned-install
+# tag. semantic-release bumps all three in the same release commit.
 version_toml = ["pyproject.toml:project.version"]
-version_variables = ["src/bosun/__init__.py:__version__"]
+version_variables = [
+    "src/bosun/__init__.py:__version__",
+    # The README's "To pin a version" command, `--tag vX.Y.Z`. The `:tf` suffix
+    # stamps the version in tag_format ("v{version}"); a space counts as the
+    # separator between `--tag` and the value. tests/test_readme.py keeps the
+    # README pin equal to project.version.
+    "README.md:--tag:tf",
+]
 
 # Merges here are squashed with the pull request body as the commit body, so a
 # release entry is a long markdown document rather than a single line. The stock

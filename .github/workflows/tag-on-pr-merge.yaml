@@ -50,8 +50,10 @@ jobs:
           git config user.name "semantic-release"
           git config user.email "semantic-release@users.noreply.github.com"
 
+      # v0.11.0 or later: deputy.toml's `README.md:--tag:tf` needs
+      # python-semantic-release 10. Keep this pin equal to pr-review.yaml's.
       - name: Install deputy
-        run: pip install "deputy @ git+https://github.com/Krande/deputy@v0.5.6"
+        run: pip install "deputy @ git+https://github.com/Krande/deputy@v0.11.0"
 
       - name: Tag + release per the PR's release label
         run: deputy tag-on-merge
