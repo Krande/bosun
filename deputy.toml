@@ -33,10 +33,26 @@ marker = "<!-- DEPUTY_PR_BOT -->"
 # default_label = "release-skip"
 
 [release]
-# bosun keeps its version in two places, kept in lockstep: the packaging source
-# (pyproject) and the importable __version__. semantic-release bumps both.
+# bosun keeps its version in three places, kept in lockstep: the packaging
+# source (pyproject), the importable __version__, and the README's pinned-install
+# tag. semantic-release bumps all three in the same release commit.
 version_toml = ["pyproject.toml:project.version"]
-version_variables = ["src/bosun/__init__.py:__version__"]
+version_variables = [
+    "src/bosun/__init__.py:__version__",
+    # The README's "To pin a version" command. deputy pins python-semantic-release
+    # 8.5.1, which has no tag-format declaration (`:tf` came later). It builds
+    #
+    #     (?x)<variable>\s*(:=|[:=])\s*(?P<quote>['"])(?P<version>...)(?P=quote)
+    #
+    # so it only rewrites a quoted bare version after `=` or `:`, never an
+    # unquoted `--tag vX.Y.Z`. The variable is spliced into that verbose-mode
+    # pattern unescaped, so this one brings its own `version` group and ends in
+    # `#`, which comments out the quoted tail. Only the digits are swapped.
+    # This leans on 8.5.1's pattern construction, so revisit it (for `:tf`) when
+    # deputy moves to a newer semantic-release; tests/test_readme.py fails the
+    # first PR after a release that left the README pin behind.
+    'README.md:--tag\ v(?P<version>[0-9]+\.[0-9]+\.[0-9]+)\b#',
+]
 
 # Merges here are squashed with the pull request body as the commit body, so a
 # release entry is a long markdown document rather than a single line. The stock

@@ -49,7 +49,7 @@ WSL reset, run it again.
 To pin a version:
 
 ```console
-pixi global install bosun --git https://github.com/Krande/bosun --tag v0.1.0
+pixi global install bosun --git https://github.com/Krande/bosun --tag v0.3.0
 ```
 
 To skip the prompt entirely:
