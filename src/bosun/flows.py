@@ -287,16 +287,21 @@ def _install_kube(wsl: Wsl, cfg: Config, log: Logger, user: str) -> None:
     tools = kube_mod.ProviderTools(wsl, cfg, provider, log)
     tools.ensure_installed(provision.apt_install, provision.apt_update)
 
-    missing = tools.missing_tools()
+    missing = tools.ensure_extra_tools(provision.apt_install)
     if missing:
         log(
-            f"warning: {provider.title} also needs {', '.join(missing)}, which no apt "
-            "repository ships. Install it in the distro before using the cluster."
+            f"warning: {provider.title} also needs {', '.join(missing)}, which bosun "
+            "cannot install. Install it in the distro before using the cluster."
         )
 
     # Last: everything above ran as root, and a root-owned kubeconfig is
     # invisible from the user's own shell.
     tools.fix_credential_ownership(user)
+
+    if provider.next_steps:
+        log(f"next, inside the distro as {user}:")
+        for step in provider.next_steps:
+            log(f"  {step}")
 
 
 def kube(runner: Runner, cfg: Config, log: Logger, action: str) -> int:

@@ -9,12 +9,14 @@ and that no cloud is named outside providers.py.
 from __future__ import annotations
 
 import json
+import pathlib
+import tomllib
 
 import pytest
 
-from bosun import flows, kube, providers
-from bosun.config import resolve
-from bosun.exec import Result, Wsl
+from bosun import cli, flows, kube, providers
+from bosun.config import ConfigError, resolve, set_values, user_config_file
+from bosun.exec import BosunError, DryRunRunner, Result, Wsl
 from bosun.kube import Kubectl, ProviderTools, channel_of, minor_of, skew, within_skew
 from fakes import FakeRunner, healthy_machine
 
@@ -249,6 +251,180 @@ def test_missing_extra_tools_are_reported():
     runner = FakeRunner().on("command -v kubelogin", Result(1))
     tools = ProviderTools(Wsl(runner, "Ubuntu-24.04"), cfg(), providers.AZURE, lambda _: None)
     assert tools.missing_tools() == ["kubelogin"]
+
+
+# ── extra tools no apt repository ships ────────────────────────────────────
+
+
+def azure_tools(runner, logs=None):
+    log = logs.append if logs is not None else (lambda _: None)
+    return ProviderTools(Wsl(runner, "Ubuntu-24.04"), cfg(), providers.AZURE, log)
+
+
+def test_every_declared_extra_tool_has_an_installer():
+    """A tool with no recipe is only ever a warning, and a warning is how an
+    Entra-ID cluster ended up unusable after a 'successful' setup."""
+    for provider in providers.PROVIDERS.values():
+        for tool in provider.extra_tools:
+            assert provider.installer_for(tool) is not None, f"{provider.name}: {tool}"
+
+
+def test_a_missing_credential_plugin_is_installed():
+    runner = FakeRunner().on("command -v kubelogin", Result(1))
+    installed: list[list[str]] = []
+
+    missing = azure_tools(runner).ensure_extra_tools(
+        lambda _w, _c, pkgs, _l: installed.append(pkgs)
+    )
+
+    assert missing == []
+    assert ["curl", "unzip"] in installed
+    assert runner.ran("install -m 0755")
+    assert runner.ran("/usr/local/bin/kubelogin")
+
+
+def test_the_credential_plugin_is_checksum_verified_before_install():
+    script = providers.AZURE.installer_for("kubelogin").script
+    assert script.index("sha256sum -c") < script.index("install -m 0755")
+    assert "set -eu" in script
+
+
+def test_the_credential_plugin_handles_both_linux_architectures():
+    script = providers.AZURE.installer_for("kubelogin").script
+    assert "dpkg --print-architecture" in script
+    assert "amd64|arm64" in script
+    assert "bin/linux_$arch/kubelogin" in script
+
+
+def test_the_credential_plugin_does_not_bring_a_second_kubectl():
+    """`az aks install-cli` would also drop a kubectl that shadows the apt one
+    whose channel bosun manages."""
+    script = providers.AZURE.installer_for("kubelogin").script
+    assert "install-cli" not in script
+    assert "kubectl" not in script
+
+
+def test_an_installed_credential_plugin_is_left_alone():
+    runner = FakeRunner().out("command -v kubelogin", "/usr/local/bin/kubelogin\n")
+    assert azure_tools(runner).ensure_extra_tools(lambda *a: True) == []
+    assert not runner.ran("sha256sum")
+
+
+def test_a_failed_plugin_install_fails_the_setup():
+    runner = FakeRunner().on("command -v kubelogin", Result(1))
+    runner.on("sha256sum -c", Result(1, "", "kubelogin-linux-amd64.zip: FAILED"))
+    with pytest.raises(BosunError, match="could not install kubelogin"):
+        azure_tools(runner).ensure_extra_tools(lambda *a: True)
+
+
+def test_a_tool_without_a_recipe_is_still_reported():
+    bare = providers.Provider(name="x", title="X", cli="x", extra_tools=("plugin",))
+    runner = FakeRunner().on("command -v plugin", Result(1))
+    tools = ProviderTools(Wsl(runner, "Ubuntu-24.04"), cfg(), bare, lambda _: None)
+    assert tools.ensure_extra_tools(lambda *a: True) == ["plugin"]
+
+
+def test_kube_setup_installs_the_credential_plugin():
+    runner = healthy_machine().out("command -v kubectl", "/usr/bin/kubectl\n")
+    runner.out("command -v az", "/usr/bin/az\n").on("command -v kubelogin", Result(1))
+    logs: list[str] = []
+    flows.kube(runner, cfg(enabled=True, provider="azure"), logs.append, "setup")
+
+    assert runner.ran("sha256sum -c")
+    assert not any("cannot install" in line for line in logs)
+    assert any("kubelogin convert-kubeconfig -l azurecli" in line for line in logs)
+
+
+def test_kube_setup_dry_run_installs_nothing(capsys):
+    runner = healthy_machine().out("command -v kubectl", "/usr/bin/kubectl\n")
+    runner.out("command -v az", "/usr/bin/az\n").on("command -v kubelogin", Result(1))
+    dry = DryRunRunner(runner)
+    flows.kube(dry, cfg(enabled=True, provider="azure"), lambda _: None, "setup")
+
+    # The recipe is shown, but never reaches the (fake) distro.
+    assert "sha256sum -c" in capsys.readouterr().out
+    assert not runner.ran("sha256sum -c")
+
+
+# ── remembering the provider ───────────────────────────────────────────────
+
+
+def setup_machine():
+    runner = healthy_machine().out("command -v kubectl", "/usr/bin/kubectl\n")
+    runner.out("command -v az", "/usr/bin/az\n")
+    runner.out("command -v kubelogin", "/usr/local/bin/kubelogin\n")
+    return runner
+
+
+def test_setup_with_a_provider_remembers_it_for_status(monkeypatch, capsys):
+    """`kube setup --provider azure` followed by a bare `kube status` used to
+    report 'none configured': --provider only lived for one run."""
+    runner = setup_machine()
+    monkeypatch.setattr("bosun.cli.SubprocessRunner", lambda **_k: runner)
+
+    assert cli.main(["kube", "setup", "--provider", "azure"]) == 0
+    target = user_config_file()
+    assert "remembered provider 'azure'" in capsys.readouterr().out
+    assert tomllib.loads(target.read_text(encoding="utf-8"))["kubernetes"] == {
+        "enabled": True,
+        "provider": "azure",
+    }
+
+    cli.main(["kube", "status"])
+    out = capsys.readouterr().out
+    assert "Azure Kubernetes Service" in out
+    assert "none configured" not in out
+
+
+def test_remembering_the_provider_keeps_the_rest_of_the_file(monkeypatch):
+    local = pathlib.Path("bosun.toml")
+    local.write_text(
+        '# my settings\n[distro]\nuser = "dev"\n\n[kubernetes]\n'
+        '# pinned for the cluster\nchannel = "v1.30"\n\n[engine]\nexpose = "tls"\n',
+        encoding="utf-8",
+    )
+    monkeypatch.setattr("bosun.cli.SubprocessRunner", lambda **_k: setup_machine())
+
+    cli.main(["kube", "setup", "--provider", "azure"])
+
+    text = local.read_text(encoding="utf-8")
+    data = tomllib.loads(text)
+    assert data["distro"] == {"user": "dev"}
+    assert data["engine"] == {"expose": "tls"}
+    assert data["kubernetes"] == {"channel": "v1.30", "enabled": True, "provider": "azure"}
+    assert "# my settings" in text and "# pinned for the cluster" in text
+    # Written to the file bosun read, not a second one it would then ignore.
+    assert not user_config_file().exists()
+
+
+def test_dry_run_does_not_remember_the_provider(monkeypatch, capsys):
+    monkeypatch.setattr("bosun.cli.SubprocessRunner", lambda **_k: setup_machine())
+    cli.main(["kube", "setup", "--provider", "azure", "--dry-run"])
+    assert "would remember provider 'azure'" in capsys.readouterr().out
+    assert not user_config_file().exists()
+
+
+def test_status_never_writes_the_config(monkeypatch):
+    monkeypatch.setattr("bosun.cli.SubprocessRunner", lambda **_k: setup_machine())
+    cli.main(["kube", "status", "--provider", "azure"])
+    assert not user_config_file().exists()
+
+
+def test_set_values_replaces_existing_keys_in_place():
+    text = '[kubernetes]\nenabled = false\nprovider = ""\n\n[apt]\nretries = 3\n'
+    out = set_values(text, "kubernetes", {"enabled": True, "provider": "azure"})
+    assert out == '[kubernetes]\nenabled = true\nprovider = "azure"\n\n[apt]\nretries = 3\n'
+
+
+def test_set_values_adds_a_missing_section():
+    out = set_values('[distro]\nuser = "dev"\n', "kubernetes", {"provider": "azure"})
+    assert tomllib.loads(out) == {"distro": {"user": "dev"}, "kubernetes": {"provider": "azure"}}
+
+
+def test_set_values_refuses_what_it_cannot_edit_safely():
+    """An inline table elsewhere would make an appended section a duplicate."""
+    with pytest.raises(ConfigError):
+        set_values('kubernetes = { channel = "v1.30" }\n', "kubernetes", {"provider": "azure"})
 
 
 # ── the flow ───────────────────────────────────────────────────────────────

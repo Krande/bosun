@@ -13,6 +13,9 @@ Settings resolve from three layers, most-specific first::
 
     CLI flag  ->  env var (BOSUN_*)  ->  bosun.toml  ->  built-in default
 
+bosun.toml is the first of: -c PATH, $BOSUN_TOML, ./bosun.toml, then the
+per-user file (%APPDATA%\\bosun\\bosun.toml on Windows).
+
 Env vars: BOSUN_TOML, BOSUN_DISTRO, BOSUN_USER, BOSUN_ENGINE, BOSUN_EXPOSE,
 BOSUN_HOST, BOSUN_PORT, BOSUN_TLS_PORT, BOSUN_CONTEXT, BOSUN_INSTALL_CLI, BOSUN_KEEPALIVE,
 BOSUN_KUBERNETES, BOSUN_KUBE_PROVIDER, BOSUN_KUBE_CHANNEL, BOSUN_VHDX.
@@ -25,7 +28,7 @@ import json
 import sys
 
 from . import __version__, flows
-from .config import ConfigError, resolve
+from .config import ConfigError, config_file, persist, resolve, user_config_file
 from .engines import ENGINES, UnsupportedEngine
 from .exec import BosunError, DryRunRunner, SubprocessRunner
 from .providers import PROVIDERS, UnsupportedProvider
@@ -75,6 +78,23 @@ def _overrides(args: argparse.Namespace) -> dict:
         # Kubernetes is disabled would be a pointless second step.
         out["kubernetes"] = {"provider": args.provider, "enabled": True}
     return {k: v for k, v in out.items() if v}
+
+
+def _remember_provider(args: argparse.Namespace, cfg, *, dry_run: bool) -> None:
+    """Persist an explicit ``kube setup --provider`` choice to bosun.toml.
+
+    ``--provider`` is otherwise only the top layer of one run's config, so the
+    next ``bosun kube status`` (or ``bosun up``) would forget it and report no
+    provider at all. Written to the file bosun already reads, else the per-user
+    file, so it is found again from any directory.
+    """
+    target = config_file(args.config) or user_config_file()
+    values = {"enabled": True, "provider": cfg.kubernetes["provider"]}
+    if dry_run:
+        _log(f"[dry-run] would remember provider {values['provider']!r} in {target}")
+        return
+    if persist(target, "kubernetes", values):
+        _log(f"remembered provider {values['provider']!r} in {target}")
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -183,7 +203,10 @@ def main(argv: list[str] | None = None) -> int:
         if args.command == "repair":
             return flows.repair(runner, cfg, _log)
         if args.command == "kube":
-            return flows.kube(runner, cfg, _log, args.action)
+            rc = flows.kube(runner, cfg, _log, args.action)
+            if args.action == "setup" and args.provider:
+                _remember_provider(args, cfg, dry_run=args.dry_run)
+            return rc
         if args.command == "config":
             print(
                 json.dumps(
@@ -196,14 +219,18 @@ def main(argv: list[str] | None = None) -> int:
                         "tls": cfg.tls,
                         "apt": cfg.apt,
                         "vhdx": cfg.vhdx,
-                        "resolved": {"endpoint": cfg.endpoint, "port": cfg.port},
+                        "resolved": {
+                            "endpoint": cfg.endpoint,
+                            "port": cfg.port,
+                            "config_file": str(config_file(args.config) or ""),
+                        },
                     },
                     indent=2,
                     sort_keys=True,
                 )
             )
             return 0
-    except (BosunError, UnsupportedEngine, UnsupportedProvider) as exc:
+    except (BosunError, ConfigError, UnsupportedEngine, UnsupportedProvider) as exc:
         print(f"\nbosun: {exc}", file=sys.stderr)
         return 1
     except KeyboardInterrupt:

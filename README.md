@@ -189,7 +189,39 @@ provider = "azure"     # or "" for kubectl only
 ```
 
 Or `bosun kube setup --provider azure`, or `BOSUN_KUBERNETES=1
-BOSUN_KUBE_PROVIDER=azure`.
+BOSUN_KUBE_PROVIDER=azure`. `kube setup --provider` remembers the choice: it
+writes `enabled = true` and `provider = "..."` into the `[kubernetes]` section
+of the bosun.toml it read — or, when there is none, the per-user file (see
+[Configuration](#configuration)) — and prints the path. Only those two keys are
+touched; every other setting and comment in the file is kept. So a later
+`bosun kube status` or `bosun up` still knows the provider without the flag.
+`--dry-run` shows where it would write and writes nothing.
+
+For Azure, setup installs the `az` CLI from Microsoft's apt repository and
+**kubelogin**, the credential plugin an Entra-ID-integrated cluster cannot be
+reached without (kubectl dropped its built-in azure auth provider in 1.26, so
+the kubeconfig `az aks get-credentials` writes names `kubelogin` as an exec
+plugin). No apt repository ships kubelogin, so bosun downloads the latest
+release zip for the distro's architecture (amd64 or arm64) from its GitHub
+releases, verifies it against the release's published `.sha256`, and installs it
+to `/usr/local/bin/kubelogin`. It is skipped when `kubelogin` is already on
+PATH, so re-running setup is safe. bosun deliberately does not use `az aks
+install-cli`, which would also install a second kubectl that shadows the apt one
+whose channel bosun manages.
+
+bosun does not log in or fetch a kubeconfig for you — it does not know which
+cluster you want. After setup, inside the distro as your own user:
+
+```sh
+az login
+az aks get-credentials --resource-group <resource-group> --name <cluster>
+kubelogin convert-kubeconfig -l azurecli
+```
+
+The last step switches the kubeconfig's exec entry from device-code login to
+reusing your `az login` session, so kubectl stops asking you to sign in again
+whenever a token expires. Re-run it after every `get-credentials`, which
+rewrites the entry.
 
 `kubectl` is provider-neutral and talks to any cluster you have a kubeconfig
 for. Everything cloud-specific — the CLI, its apt source, its credential plugin
@@ -244,12 +276,26 @@ user = "dev"
 expose = "tls"
 ```
 
-`bosun config` prints what a given setup actually resolves to, which is the
-quickest way to find out why something isn't taking effect.
+bosun reads exactly one config file, the first of:
+
+1. the path given with `-c`;
+2. `$BOSUN_TOML`;
+3. `./bosun.toml` in the current directory;
+4. the per-user file: `%APPDATA%\bosun\bosun.toml` on Windows,
+   `$XDG_CONFIG_HOME/bosun/bosun.toml` (default `~/.config`) elsewhere.
+
+The per-user file is found from any directory, which is why choices bosun
+remembers for you (such as `kube setup --provider`) land there when no other
+file is in use.
+
+`bosun config` prints what a given setup actually resolves to — including which
+file it read, under `resolved.config_file` — which is the quickest way to find
+out why something isn't taking effect.
 
 Env vars: `BOSUN_TOML`, `BOSUN_DISTRO`, `BOSUN_USER`, `BOSUN_ENGINE`,
 `BOSUN_EXPOSE`, `BOSUN_HOST`, `BOSUN_PORT`, `BOSUN_TLS_PORT`, `BOSUN_CONTEXT`,
-`BOSUN_INSTALL_CLI`, `BOSUN_KEEPALIVE`, `BOSUN_VHDX`.
+`BOSUN_INSTALL_CLI`, `BOSUN_KEEPALIVE`, `BOSUN_KUBERNETES`,
+`BOSUN_KUBE_PROVIDER`, `BOSUN_KUBE_CHANNEL`, `BOSUN_VHDX`.
 
 ## Exposure modes
 
