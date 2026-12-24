@@ -68,7 +68,7 @@ bosun up --user dev --no-prompt
 | `bosun keepalive` | Hold the distro open so the endpoint keeps answering. |
 | `bosun repair` | Unstick a WSL install that stopped responding. Never deletes a distro. |
 | `bosun kube` | kubectl, and a managed-cluster CLI. Opt-in. |
-| `bosun down` | Unregister the distro. Destructive; asks first. |
+| `bosun down` | Unregister the distro. Destructive; asks first. Needs the exact name, from `[distro].name` or `--distro`. |
 | `bosun config` | Print the resolved settings and exit. |
 
 All of them take `--dry-run` (reads execute, writes are only printed) and

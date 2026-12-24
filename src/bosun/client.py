@@ -9,10 +9,13 @@ by something else.
 
 from __future__ import annotations
 
+import errno
 import json
+import os
 import pathlib
 import shutil
 import socket
+import tempfile
 from collections.abc import Callable
 
 from .config import Config
@@ -234,15 +237,47 @@ def is_plugin(runner: Runner, binary: str) -> bool:
     return isinstance(meta, dict) and "SchemaVersion" in meta
 
 
-def read_client_config(path: pathlib.Path) -> dict:
-    """Load the client's config.json, treating anything unreadable as empty."""
-    if not path.is_file():
-        return {}
+def read_client_config(path: pathlib.Path) -> dict | None:
+    """Load the client's config.json, or None when it exists but is not usable.
+
+    A missing or empty file is an empty config. Anything else that does not
+    yield a JSON object must not be mistaken for one: the caller writes the
+    result back, which would discard the registry logins the file may hold.
+    """
     try:
-        loaded = json.loads(path.read_text(encoding="utf-8"))
-    except (json.JSONDecodeError, OSError):
-        return {}
-    return loaded if isinstance(loaded, dict) else {}
+        # utf-8-sig: Windows editors and PowerShell add a byte order mark.
+        text = path.read_text(encoding="utf-8-sig")
+        loaded = json.loads(text) if text.strip() else {}
+    except FileNotFoundError:
+        # A dangling link is a config that is out of reach, not an absent one.
+        return None if path.is_symlink() else {}
+    except (OSError, ValueError, RecursionError):  # ValueError: bad UTF-8 or bad JSON
+        return None
+    return loaded if isinstance(loaded, dict) else None
+
+
+def write_client_config(path: pathlib.Path, config: dict) -> None:
+    """Replace config.json in one step, so an interrupted write cannot truncate it."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    target = pathlib.Path(os.path.realpath(path))  # keep a symlink, update what it points at
+    exists = target.exists()
+    if exists and not os.access(target, os.W_OK):
+        # Replacing needs no write permission on the file itself; respect it anyway.
+        raise PermissionError(errno.EACCES, os.strerror(errno.EACCES), str(target))
+
+    # mkstemp creates the file readable by its owner only.
+    fd, name = tempfile.mkstemp(dir=target.parent, prefix=f".{target.name}.")
+    tmp = pathlib.Path(name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(json.dumps(config, indent=2) + "\n")
+            fh.flush()
+            os.fsync(fh.fileno())
+        if exists:
+            shutil.copymode(target, tmp)
+        os.replace(tmp, target)
+    finally:
+        tmp.unlink(missing_ok=True)
 
 
 def wire_plugins(
@@ -276,8 +311,20 @@ def wire_plugins(
     path = client_config_path(spec, home)
     # Read-modify-write. This file also holds registry credentials and the
     # selected context, none of which bosun has any business discarding.
+    # The warnings name the path only: the content may include credentials.
     config = read_client_config(path)
-    existing = [d for d in config.get(PLUGIN_DIRS_KEY, []) if isinstance(d, str)]
+    if config is None:
+        log(f"warning: {path} is not a readable JSON object; left as is, CLI plugins not wired")
+        return []
+    existing = config.get(PLUGIN_DIRS_KEY)
+    if existing is None:
+        existing = []
+    if not isinstance(existing, list) or not all(isinstance(d, str) for d in existing):
+        log(
+            f"warning: {PLUGIN_DIRS_KEY} in {path} is not a list of paths; "
+            "left as is, CLI plugins not wired"
+        )
+        return []
     merged = existing + [d for d in dirs if d not in existing]
 
     if merged == existing:
@@ -288,7 +335,10 @@ def wire_plugins(
         return usable
 
     config[PLUGIN_DIRS_KEY] = merged
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(config, indent=2) + "\n", encoding="utf-8")
+    try:
+        write_client_config(path, config)
+    except OSError as exc:
+        log(f"warning: could not write {path} ({exc.strerror}); CLI plugins not wired")
+        return []
     log(f"wired {', '.join(usable)} as {spec.host_cli} CLI plugins")
     return usable
