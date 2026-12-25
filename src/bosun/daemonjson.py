@@ -40,14 +40,14 @@ def desired(cfg: Config, spec: EngineSpec) -> dict[str, Any]:
         # networks, a daemon listening on every interface is an exposure that
         # mutual TLS only partly offsets. Widen deliberately via [engine].host.
         return {
-            "hosts": [unix, f"tcp://{cfg.engine['host']}:{cfg.port}"],
+            "hosts": [unix, cfg.listen_url],
             "tlsverify": True,
             "tlscacert": f"{tls_dir}/ca.pem",
             "tlscert": f"{tls_dir}/server-cert.pem",
             "tlskey": f"{tls_dir}/server-key.pem",
         }
 
-    return {"hosts": [unix, f"tcp://{cfg.engine['host']}:{cfg.port}"]}
+    return {"hosts": [unix, cfg.listen_url]}
 
 
 def parse(raw: str) -> dict[str, Any]:

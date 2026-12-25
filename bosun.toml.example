@@ -9,6 +9,7 @@
 # then the per-user file (%APPDATA%\bosun\bosun.toml on Windows,
 # ~/.config/bosun/bosun.toml elsewhere). `bosun kube setup --provider` writes
 # its choice into that same file, or the per-user one when there is none.
+# A key or section bosun does not know, or a value of the wrong type, is an error.
 # Check what a given config actually resolves to with:  bosun config
 
 [distro]
@@ -37,7 +38,8 @@ systemd = true
 name = "docker"
 
 # How Windows reaches the engine:
-#   "tcp"   plain TCP on `port`, loopback only. Convenient; unauthenticated.
+#   "tcp"   plain TCP on `port`. Convenient; unauthenticated, so loopback only
+#           unless `allow_insecure_host` is set.
 #   "tls"   mutual TLS on `tls_port`, client certs exported to Windows.
 #   "unix"  unix socket only — nothing exposed to Windows at all.
 #
@@ -46,7 +48,16 @@ name = "docker"
 # Use "tls" on a shared or untrusted host, or whenever `host` is not loopback.
 expose = "tcp"
 
+# The address the engine binds. With 0.0.0.0 or :: it listens on every interface,
+# and the client context uses 127.0.0.1.
 host = "127.0.0.1"
+
+# With expose = "tcp", `bosun up` refuses any `host` other than 127.0.0.0/8, ::1
+# or "localhost", because it gives root in the distro to anyone on that network.
+# Set this to true to do it anyway. "tls" does not need it. Other commands work
+# either way.
+allow_insecure_host = false
+
 port = 2375
 tls_port = 2376
 
