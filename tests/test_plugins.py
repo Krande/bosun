@@ -15,6 +15,8 @@ from its new location, which is not a safe assumption on every Windows install.
 from __future__ import annotations
 
 import json
+import os
+import stat
 
 import pytest
 
@@ -135,14 +137,187 @@ def test_wiring_can_be_switched_off(tmp_path, fake_binaries):
     assert not (tmp_path / ".docker").exists()
 
 
-def test_a_corrupt_config_is_replaced_rather_than_crashing(tmp_path, fake_binaries):
-    home = tmp_path / "home"
+def write_config(home, raw: bytes):
     path = home / ".docker" / "config.json"
     path.parent.mkdir(parents=True)
-    path.write_text("{ this is not json")
+    path.write_bytes(raw)
+    return path
+
+
+def assert_left_alone(home, path, raw, runner=None):
+    """Nothing wired, file untouched, one warning that does not quote the file."""
+    logs: list[str] = []
+    assert client.wire_plugins(runner or responding(), resolve(), DOCKER, logs.append, home) == []
+
+    assert path.read_bytes() == raw
+    assert [p.name for p in path.parent.iterdir()] == ["config.json"]
+    assert len(logs) == 1
+    assert "warning" in logs[0]
+    assert str(path) in logs[0]
+    assert "not wired" in logs[0]
+    assert "c2VjcmV0" not in logs[0]
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [
+        b'{"auths": {"registry.example": {"auth": "c2VjcmV0"}},}',
+        b'{"auth": "c2VjcmV0", "name": "\xe6"}',
+        '{"auth": "c2VjcmV0"}'.encode("utf-16"),
+        b'["c2VjcmV0"]',
+        b"null",
+        b"[" * 200_000,
+    ],
+    ids=["not-json", "not-utf8", "utf16", "list", "null", "too-deep"],
+)
+def test_a_config_that_cannot_be_understood_is_left_alone(tmp_path, fake_binaries, raw):
+    """It may hold registry logins; replacing it would discard them."""
+    home = tmp_path / "home"
+    assert_left_alone(home, write_config(home, raw), raw)
+
+
+def test_an_unreadable_config_is_left_alone(tmp_path, fake_binaries, monkeypatch):
+    home = tmp_path / "home"
+    raw = b'{"auth": "c2VjcmV0"}'
+    path = write_config(home, raw)
+
+    def denied(*_a, **_k):
+        raise PermissionError(13, "Permission denied")
+
+    with monkeypatch.context() as patch:
+        patch.setattr("pathlib.Path.read_text", denied)
+        patch.setattr("pathlib.Path.read_bytes", denied)
+        logs: list[str] = []
+        assert client.wire_plugins(responding(), resolve(), DOCKER, logs.append, home) == []
+
+    assert path.read_bytes() == raw
+    assert len(logs) == 1 and str(path) in logs[0]
+
+
+@pytest.mark.parametrize("value", ["/c2VjcmV0", {"a": 1}, 7, False, ["/ok", 7]])
+def test_extra_dirs_of_the_wrong_type_are_left_alone(tmp_path, fake_binaries, value):
+    home = tmp_path / "home"
+    raw = json.dumps({"cliPluginsExtraDirs": value}).encode()
+    assert_left_alone(home, write_config(home, raw), raw)
+
+
+def test_a_bad_config_gets_the_same_warning_under_dry_run(tmp_path, fake_binaries):
+    home = tmp_path / "home"
+    raw = b"{ c2VjcmV0"
+    assert_left_alone(home, write_config(home, raw), raw, DryRunRunner(responding()))
+
+
+def test_null_extra_dirs_count_as_unset(tmp_path, fake_binaries):
+    home = tmp_path / "home"
+    write_config(home, b'{"cliPluginsExtraDirs": null, "currentContext": "x"}')
+    client.wire_plugins(responding(), resolve(), DOCKER, lambda _: None, home)
+    assert config_of(home) == {"cliPluginsExtraDirs": [str(fake_binaries)], "currentContext": "x"}
+
+
+def test_a_byte_order_mark_does_not_lose_the_config(tmp_path, fake_binaries):
+    home = tmp_path / "home"
+    write_config(home, b'\xef\xbb\xbf{"auths": {"registry.example": {}}}')
+    client.wire_plugins(responding(), resolve(), DOCKER, lambda _: None, home)
+    assert config_of(home) == {
+        "auths": {"registry.example": {}},
+        "cliPluginsExtraDirs": [str(fake_binaries)],
+    }
+
+
+@pytest.mark.parametrize("raw", [b"", b" \n", b"\xef\xbb\xbf"])
+def test_an_empty_config_is_filled_in(tmp_path, fake_binaries, raw):
+    home = tmp_path / "home"
+    write_config(home, raw)
+    client.wire_plugins(responding(), resolve(), DOCKER, lambda _: None, home)
+    assert config_of(home) == {"cliPluginsExtraDirs": [str(fake_binaries)]}
+
+
+def test_a_failed_write_keeps_the_old_config(tmp_path, fake_binaries, monkeypatch):
+    home = tmp_path / "home"
+    raw = b'{"auth": "c2VjcmV0"}'
+    path = write_config(home, raw)
+
+    def locked(*_a, **_k):
+        raise PermissionError(13, "in use")
+
+    monkeypatch.setattr("os.replace", locked)
+    assert_left_alone(home, path, raw)
+
+
+def test_an_interrupted_write_keeps_the_old_config(tmp_path, fake_binaries, monkeypatch):
+    home = tmp_path / "home"
+    raw = b'{"auth": "c2VjcmV0"}'
+    path = write_config(home, raw)
+
+    def interrupted(*_a, **_k):
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr("os.replace", interrupted)
+    with pytest.raises(KeyboardInterrupt):
+        client.wire_plugins(responding(), resolve(), DOCKER, lambda _: None, home)
+
+    assert path.read_bytes() == raw
+    assert [p.name for p in path.parent.iterdir()] == ["config.json"]
+
+
+def test_a_read_only_config_is_not_replaced(tmp_path, fake_binaries, monkeypatch):
+    """os.replace needs no permission on the file itself, so it has to be checked."""
+    home = tmp_path / "home"
+    raw = b'{"auth": "c2VjcmV0"}'
+    path = write_config(home, raw)
+    monkeypatch.setattr("os.access", lambda *_a, **_k: False)
+    assert_left_alone(home, path, raw)
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX file modes")
+@pytest.mark.parametrize("mode", [0o600, 0o640])
+def test_the_file_mode_is_kept(tmp_path, fake_binaries, mode):
+    home = tmp_path / "home"
+    path = write_config(home, b"{}")
+    path.chmod(mode)
+    client.wire_plugins(responding(), resolve(), DOCKER, lambda _: None, home)
+    assert "cliPluginsExtraDirs" in config_of(home)
+    assert stat.S_IMODE(path.stat().st_mode) == mode
+
+
+def symlink(link, target):
+    try:
+        link.symlink_to(target)
+    except OSError:
+        pytest.skip("symlinks are not available here")
+
+
+def test_a_symlinked_config_is_updated_at_its_target(tmp_path, fake_binaries):
+    home = tmp_path / "home"
+    target = tmp_path / "elsewhere" / "real.json"
+    target.parent.mkdir()
+    target.write_text('{"currentContext": "x"}')
+    link = home / ".docker" / "config.json"
+    link.parent.mkdir(parents=True)
+    symlink(link, target)
 
     client.wire_plugins(responding(), resolve(), DOCKER, lambda _: None, home)
-    assert config_of(home)["cliPluginsExtraDirs"] == [str(fake_binaries)]
+
+    assert link.is_symlink()
+    assert json.loads(target.read_text()) == {
+        "currentContext": "x",
+        "cliPluginsExtraDirs": [str(fake_binaries)],
+    }
+
+
+def test_a_dangling_symlink_is_left_alone(tmp_path, fake_binaries):
+    """The config exists somewhere that is not available now; do not start a new one."""
+    home = tmp_path / "home"
+    target = tmp_path / "gone.json"
+    link = home / ".docker" / "config.json"
+    link.parent.mkdir(parents=True)
+    symlink(link, target)
+    logs: list[str] = []
+
+    assert client.wire_plugins(responding(), resolve(), DOCKER, logs.append, home) == []
+
+    assert link.is_symlink() and not target.exists()
+    assert len(logs) == 1 and str(link) in logs[0]
 
 
 def test_the_handshake_probe_is_read_only():
