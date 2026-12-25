@@ -2,13 +2,25 @@
 
 from __future__ import annotations
 
+import os
+import shutil
 import subprocess
+
+import pytest
 
 from bosun import exec as bosun_exec
 from bosun import tls
 from bosun.config import resolve
 from bosun.engines import DOCKER
-from bosun.exec import DryRunRunner, Result, SubprocessRunner, Wsl, command_line, decode_output
+from bosun.exec import (
+    BosunError,
+    DryRunRunner,
+    Result,
+    SubprocessRunner,
+    Wsl,
+    command_line,
+    decode_output,
+)
 from fakes import FakeRunner
 
 
@@ -56,6 +68,69 @@ def test_write_file_always_runs_as_root():
 def test_read_file_returns_empty_when_absent():
     runner = FakeRunner().on("cat /nope", Result(1, "", "No such file"))
     assert Wsl(runner, "Ubuntu-24.04").read_file("/nope") == ""
+
+
+class LocalBash:
+    """Runs what Wsl sends into the distro in this machine's own shell instead."""
+
+    def __init__(self):
+        self.read_flags: list[bool] = []
+
+    def run(self, cmd, *, read_only=False, timeout=None, **_):
+        self.read_flags.append(read_only)
+        inner = list(cmd)[list(cmd).index("--") + 1 :]
+        res = subprocess.run(inner, capture_output=True, text=True, timeout=timeout)
+        return Result(res.returncode, res.stdout, res.stderr)
+
+
+needs_bash = pytest.mark.skipif(
+    os.name == "nt" or shutil.which("bash") is None, reason="needs a native bash"
+)
+
+
+@needs_bash
+def test_read_existing_file_in_a_real_shell(tmp_path):
+    runner = LocalBash()
+    wsl = Wsl(runner, "Ubuntu-24.04")
+    path = tmp_path / "it's a file"
+
+    assert wsl.read_existing_file(str(path)) == "", "missing"
+    path.write_text("")
+    assert wsl.read_existing_file(str(path)) == "", "empty"
+    path.write_text("key='$HOME'\n")
+    assert wsl.read_existing_file(str(path)) == "key='$HOME'\n"
+    assert wsl.read_existing_file(str(tmp_path / "no" / "dir")) == "", "missing parent"
+    assert all(runner.read_flags)
+
+
+@needs_bash
+@pytest.mark.parametrize("kind", ["directory", "dangling", "loop"])
+def test_read_existing_file_rejects_what_is_there_but_unreadable(tmp_path, kind):
+    path = tmp_path / "entry"
+    if kind == "directory":
+        path.mkdir()
+    else:
+        path.symlink_to(path if kind == "loop" else tmp_path / "gone")
+
+    with pytest.raises(BosunError, match="entry"):
+        Wsl(LocalBash(), "Ubuntu-24.04").read_existing_file(str(path))
+
+
+@pytest.mark.parametrize(
+    "probe",
+    [
+        Result(0),
+        Result(1, "", "the distro did not answer"),
+        Result(124, "", "timed out", timed_out=True),
+        Result(bosun_exec.MISSING_FILE, "", "timed out", timed_out=True),
+        Result(4294967295),
+    ],
+)
+def test_read_existing_file_needs_proof_that_the_file_is_missing(probe):
+    """Any other answer from the probe, success included, is not that proof."""
+    runner = FakeRunner().on("[ -e /etc/x ]", probe).fail("cat /etc/x")
+    with pytest.raises(BosunError, match="/etc/x"):
+        Wsl(runner, "Ubuntu-24.04").read_existing_file("/etc/x")
 
 
 def test_result_helpers():

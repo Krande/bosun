@@ -211,6 +211,22 @@ def test_wsl_conf_is_written_when_the_user_differs():
     assert "default=dev" in runner.written_content(-1)
 
 
+def test_a_missing_wsl_conf_is_created():
+    runner = FakeRunner().missing("/etc/wsl.conf")
+    wsl = Wsl(runner, "Ubuntu-24.04")
+    assert distro.configure_wsl_conf(wsl, resolve(), "dev", lambda _: None) is True
+    assert "default=dev" in runner.written_content(-1)
+
+
+def test_an_unreadable_wsl_conf_is_not_overwritten():
+    """Taken for empty, it would lose its [network] and [automount] sections."""
+    timeout = Result(124, "", "timed out", timed_out=True)
+    runner = FakeRunner().on("cat /etc/wsl.conf", timeout)
+    with pytest.raises(BosunError, match=r"/etc/wsl\.conf"):
+        distro.configure_wsl_conf(Wsl(runner, "Ubuntu-24.04"), resolve(), "dev", lambda _: None)
+    assert all(runner.read_flags), "something was written"
+
+
 # ── usernames and passwords ────────────────────────────────────────────────
 #
 # useradd's own refusal is a bare exit code and a message about an "invalid

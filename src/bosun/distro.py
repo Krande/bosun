@@ -354,7 +354,7 @@ def configure_wsl_conf(wsl: Wsl, cfg: Config, user: str, log: Callable[[str], No
     settings to apply. Read-modify-write through :mod:`bosun.wslconf` so that
     unrelated sections already in the file survive.
     """
-    current = wsl.read_file("/etc/wsl.conf")
+    current = wsl.read_existing_file("/etc/wsl.conf")
     want = wslconf.with_default_user(current, user)
     if cfg.distro.get("systemd", True):
         want = wslconf.with_systemd(want)
