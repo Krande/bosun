@@ -236,8 +236,18 @@ Two things it handles that are easy to get wrong:
 - **Version skew.** kubectl supports one minor either side of the API server,
   and managed offerings deliberately trail upstream stable — so a fresh install
   from the stable channel is out of skew against a real cluster more often than
-  not. bosun re-points the repository at the cluster's own minor once a cluster
-  is known.
+  not. When your Linux user has a kubeconfig with a current context, `kube
+  setup` (and `up` with kubernetes enabled) asks that cluster for its version,
+  and if kubectl is more than one minor away it switches the repository and
+  kubectl to the cluster's own minor, downgrading kubectl if needed. So re-run
+  `bosun kube setup` after fetching a kubeconfig. A cluster that does not answer
+  within about 20 seconds, or wants an interactive login, is skipped with a note.
+
+To choose the version yourself, set `channel = "v1.31"` under `[kubernetes]`.
+Setup switches an installed kubectl when the channel changes, and an explicit
+channel wins over the cluster's version: bosun then only warns about the skew. A
+kubectl package on hold (`apt-mark hold`) is never changed; when it would have
+to be, setup stops with an error.
 
 Installs run as root, then the credential directories are handed back to your
 Linux user. A root-owned `~/.kube/config` is invisible from the shell you type

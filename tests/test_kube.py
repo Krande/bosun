@@ -9,7 +9,10 @@ and that no cloud is named outside providers.py.
 from __future__ import annotations
 
 import json
+import os
 import pathlib
+import shutil
+import subprocess
 import tomllib
 
 import pytest
@@ -105,18 +108,363 @@ def version_json(v):
     return json.dumps({"clientVersion": {"gitVersion": v}})
 
 
+def cluster_machine(client, server, *, source=None, apt_works=True):
+    """A machine with kubectl ``client``, whose kubeconfig points at ``server``.
+
+    Installing kubectl from a channel changes the version it reports to that
+    minor's .9 patch, unless ``apt_works`` is False.
+    """
+    state = {"client": client}
+
+    def install(script):
+        if apt_works:
+            state["client"] = "v" + script.split("kubectl=")[1].split("*")[0] + "9"
+        return Result(0)
+
+    runner = healthy_machine()
+    runner.on("kubectl version --client", lambda _: Result(0, version_json(state["client"])))
+    runner.on("'kubectl=", install)
+    if source:
+        runner.out("cat /etc/apt/sources.list.d/kubernetes.list", f"stable:/{source}/deb/ /\n")
+    if server:
+        answer = json.dumps({"serverVersion": {"gitVersion": server}})
+        runner.out("--request-timeout", f"{kube._CONTEXT_MARKER}\n{answer}\n")
+    return runner
+
+
+def setup(runner, **kw):
+    logs: list[str] = []
+    flows.kube(runner, cfg(enabled=True, **kw), logs.append, "setup")
+    return logs
+
+
 def test_a_client_within_skew_is_left_alone():
     runner = FakeRunner().out("kubectl version", version_json("v1.31.0"))
     assert kubectl(runner).align_to_server("v1.30.5", lambda *a: True, lambda *a: None) is False
     assert not runner.ran("stable:/v1.30/")
 
 
-def test_a_client_out_of_skew_is_realigned_to_the_cluster():
+@pytest.mark.parametrize("client", ["v1.34.0", "v1.27.3"])
+def test_a_client_out_of_skew_is_realigned_to_the_cluster(client):
     """Managed offerings trail upstream stable, so the newest kubectl is
     routinely too new for the cluster you actually have."""
-    runner = FakeRunner().out("kubectl version", version_json("v1.34.0"))
-    assert kubectl(runner).align_to_server("v1.30.5", lambda *a: True, lambda *a: None) is True
+    runner = cluster_machine(client, "v1.30.5")
+    logs = setup(runner)
     assert runner.ran("stable:/v1.30/")
+    # A plain install would keep a newer kubectl and exit 0.
+    assert runner.ran("--allow-downgrades 'kubectl=1.30.*'")
+    assert any(f"kubectl {client} is out of skew" in line for line in logs)
+    assert not any("warning" in line for line in logs)
+    assert any("installed (v1.30.9)" in line for line in logs)
+
+
+@pytest.mark.parametrize("client", ["v1.29.0", "v1.30.0", "v1.31.0"])
+def test_setup_leaves_a_client_within_skew_alone(client):
+    runner = cluster_machine(client, "v1.30.5")
+    setup(runner)
+    assert not runner.ran("pkgs.k8s.io")
+    assert not runner.ran("apt-get")
+
+
+def test_up_aligns_kubectl_too(monkeypatch):
+    monkeypatch.setattr("bosun.client.have", lambda _n: True)
+    runner = cluster_machine("v1.34.0", "v1.30.5")
+    flows.up(runner, cfg(enabled=True), lambda _: None, prompt=False)
+    assert runner.ran("stable:/v1.30/")
+
+
+def test_the_server_is_asked_as_the_linux_user_after_the_provider_is_ready():
+    """The kubeconfig is per-user, and reaching the cluster can take the
+    provider's credential plugin."""
+    runner = cluster_machine("v1.30.0", "v1.30.5")
+    runner.on("command -v kubelogin", Result(1))
+    setup(runner, provider="azure")
+
+    asked = next(i for i, d in enumerate(runner.displays) if "--request-timeout" in d)
+    owned = next(i for i, d in enumerate(runner.displays) if "chown -R dev:dev ~dev/.kube" in d)
+    plugin = next(i for i, d in enumerate(runner.displays) if "sha256sum -c" in d)
+    assert plugin < owned < asked
+    assert runner.calls[asked][runner.calls[asked].index("-u") + 1] == "dev"
+    assert runner.read_flags[asked]
+
+
+def test_status_does_not_ask_the_server():
+    runner = cluster_machine("v1.34.0", "v1.30.5")
+    flows.kube(runner, cfg(), lambda _: None, "status")
+    assert not runner.ran("--request-timeout")
+
+
+def test_no_kubeconfig_is_not_mentioned():
+    runner = cluster_machine("v1.34.0", None)
+    runner.out("--request-timeout", "")
+    logs = setup(runner)
+    assert not any("cluster" in line or "skew" in line for line in logs)
+    assert not runner.ran("pkgs.k8s.io")
+
+
+@pytest.mark.parametrize("code,timed_out", [(1, False), (124, True)])
+def test_a_server_that_does_not_answer_is_one_line_and_no_failure(code, timed_out):
+    runner = cluster_machine("v1.34.0", None)
+    answer = f"{kube._CONTEXT_MARKER}\n{version_json('v1.34.0')}"
+    runner.on("--request-timeout", Result(code, answer, "", timed_out))
+    logs = setup(runner)
+    assert sum("did not report a version" in line for line in logs) == 1
+    assert not runner.ran("pkgs.k8s.io")
+
+
+@pytest.mark.parametrize(
+    "server,expected",
+    [
+        ({"gitVersion": "v1.30.5"}, "v1.30.5"),
+        ({"gitVersion": "v1.30.5-gke.100"}, "v1.30.5-gke.100"),
+        ({"gitVersion": "v1.30.5+build.7", "major": "1", "minor": "30+"}, "v1.30.5+build.7"),
+        ({"major": "1", "minor": "30+"}, "1.30+"),
+        ({"gitVersion": 5, "major": 1, "minor": 30}, "1.30"),
+        ({"gitVersion": "custom", "major": "1", "minor": "30"}, "1.30"),
+        ({"gitVersion": "v1.30\u001b[2J", "major": "", "minor": ""}, None),
+        ({}, None),
+        (None, None),
+    ],
+)
+def test_server_version_strings(server, expected):
+    version = kube.parse_server_version(json.dumps({"serverVersion": server}))
+    assert version == expected
+    assert channel_of(version) == ("v1.30" if expected else None)
+
+
+@pytest.mark.parametrize("output", ["", "not json", "[]", "{}"])
+def test_output_without_a_server_version(output):
+    assert kube.parse_server_version(output) is None
+
+
+def test_a_kubectl_still_out_of_skew_is_warned_about():
+    """Another copy earlier on PATH hides the one apt just installed."""
+    runner = cluster_machine("v1.34.0", "v1.30.5", apt_works=False)
+    logs = setup(runner)
+    assert any("warning" in line and "v1.34.0" in line for line in logs)
+
+
+def test_a_held_kubectl_is_an_error_before_anything_changes():
+    runner = cluster_machine("v1.34.0", "v1.30.5").out("showhold", "kubectl\n")
+    with pytest.raises(BosunError, match="on hold"):
+        setup(runner)
+    assert not runner.ran("pkgs.k8s.io")
+
+
+def test_a_held_kubectl_that_need_not_change_is_fine():
+    runner = cluster_machine("v1.30.0", "v1.30.5").out("showhold", "kubectl\n")
+    setup(runner)
+
+
+def test_a_missing_channel_for_the_cluster_does_not_fail_setup():
+    """Not every server version has a channel, and kubectl works as before."""
+    runner = cluster_machine("v1.34.0", "v1.12.0").fail("Release.key", "curl: (22) 404")
+    logs = setup(runner)
+    assert any("warning: kubectl stays at v1.34.0" in line for line in logs)
+    assert not runner.ran("apt-get")
+
+
+def test_alignment_dry_run_writes_nothing(capsys):
+    runner = cluster_machine("v1.34.0", "v1.30.5")
+    logs: list[str] = []
+    flows.kube(DryRunRunner(runner), cfg(enabled=True), logs.append, "setup")
+
+    assert "kubectl=1.30.*" in capsys.readouterr().out
+    assert all(runner.read_flags)
+    assert not any("warning" in line for line in logs)
+
+
+# ── an explicit channel ────────────────────────────────────────────────────
+
+
+def test_a_changed_channel_is_applied_to_an_installed_kubectl():
+    runner = cluster_machine("v1.34.0", None, source="v1.34")
+    logs = setup(runner, channel="v1.31")
+    assert runner.ran("stable:/v1.31/")
+    assert runner.ran("'kubectl=1.31.*'")
+    assert any("installed (v1.31.9)" in line for line in logs)
+
+
+def test_an_unchanged_channel_changes_nothing():
+    runner = cluster_machine("v1.31.0", None, source="v1.31")
+    setup(runner, channel="v1.31")
+    assert not runner.ran("apt-get")
+
+
+def test_an_interrupted_channel_switch_is_finished():
+    """The source file was replaced, but the install from it failed."""
+    runner = cluster_machine("v1.34.0", None, source="v1.31")
+    setup(runner, channel="v1.31")
+    assert runner.ran("'kubectl=1.31.*'")
+
+
+def test_an_explicit_channel_wins_over_alignment():
+    runner = cluster_machine("v1.34.0", "v1.30.5", source="v1.34")
+    logs = setup(runner, channel="v1.34")
+    assert not runner.ran("apt-get")
+    assert any("warning" in line and "v1.30.5" in line for line in logs)
+
+
+@pytest.mark.parametrize(
+    "channel",
+    ["1.31", "latest", "v1", "v1.31.2", "v1.31/", "v1.31\nv1.32", "v1.31;id", "v1.\u0663"],
+)
+@pytest.mark.parametrize("installed", [True, False])
+def test_a_malformed_channel_is_refused_before_anything_is_written(channel, installed):
+    runner = cluster_machine("v1.34.0", "v1.30.5")
+    if not installed:
+        runner.on("command -v kubectl", Result(1))
+    with pytest.raises(BosunError, match=r'in the form "v1\.31"'):
+        setup(runner, channel=channel)
+    assert all(runner.read_flags)
+
+
+# ── the scripts, in a real bash ────────────────────────────────────────────
+
+real_bash = pytest.mark.skipif(
+    os.name == "nt" or not (shutil.which("bash") and shutil.which("timeout")),
+    reason="needs bash and coreutils timeout",
+)
+
+
+class LocalBash:
+    """Runs what Wsl hands to wsl.exe in a local login shell instead.
+
+    The stubs reach PATH through the profile in a temporary home, because a
+    login shell resets the PATH it inherits.
+    """
+
+    def __init__(self, home, **stubs):
+        self.env = {"HOME": str(home), "PATH": os.environ["PATH"]}
+        bin_dir = home / "bin"
+        bin_dir.mkdir(parents=True)
+        for name, body in stubs.items():
+            (bin_dir / name).write_text(f"#!/bin/bash\n{body}\n", encoding="utf-8")
+            (bin_dir / name).chmod(0o755)
+        (home / ".bash_profile").write_text(
+            f'echo "profile noise"\nexport PATH="{bin_dir}:$PATH"\n', encoding="utf-8"
+        )
+
+    def run(self, cmd, *, timeout=None, **_):
+        proc = subprocess.run(
+            cmd[cmd.index("--") + 1 :],
+            env=self.env,
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=5,
+        )
+        return Result(proc.returncode, proc.stdout, proc.stderr)
+
+
+def ask_server(tmp_path, stub):
+    logs: list[str] = []
+    runner = LocalBash(tmp_path / "home", kubectl=stub)
+    version = Kubectl(Wsl(runner, "Ubuntu-24.04"), cfg(), logs.append).server_version("dev")
+    return version, logs
+
+
+CONTEXT = 'if [ "$1" = config ]; then echo ctx; exit 0; fi\n'
+
+
+@real_bash
+def test_script_reads_the_server_version(tmp_path):
+    # `cat` would swallow the rest of the script if stdin were left open.
+    answer = json.dumps({"serverVersion": {"gitVersion": "v1.30.5"}})
+    assert ask_server(tmp_path, f"cat\n{CONTEXT}echo '{answer}'") == ("v1.30.5", [])
+
+
+@real_bash
+def test_script_is_silent_without_a_current_context(tmp_path):
+    stub = 'if [ "$1" = config ]; then echo "error: not set" >&2; exit 1; fi\necho unexpected'
+    assert ask_server(tmp_path, stub) == (None, [])
+
+
+@real_bash
+def test_script_reports_an_unreachable_server_once(tmp_path):
+    version, logs = ask_server(tmp_path, f"{CONTEXT}echo '{version_json('v1.34.0')}'; exit 1")
+    assert version is None
+    assert len(logs) == 1
+
+
+@real_bash
+def test_script_ends_a_credential_plugin_that_waits_for_a_login(tmp_path, monkeypatch):
+    script = kube.SERVER_VERSION_SCRIPT.replace("KILL 20 ", "KILL 0.3 ")
+    assert script != kube.SERVER_VERSION_SCRIPT
+    monkeypatch.setattr(kube, "SERVER_VERSION_SCRIPT", script)
+    # The child ignores TERM, as a plugin blocked in a login might.
+    version, logs = ask_server(tmp_path, f"{CONTEXT}(trap '' TERM; sleep 60; sleep 60)")
+    assert version is None
+    assert len(logs) == 1
+
+
+def add_source(tmp_path, monkeypatch, which, **stubs):
+    """Run one of the two add_repository methods against files in tmp_path."""
+    keyring, listing = tmp_path / "keyrings" / "k.gpg", tmp_path / "k.list"
+    keyring.parent.mkdir()
+    keyring.write_text("old key")
+    listing.write_text("old source")
+    monkeypatch.setattr(kube, "KEYRING_DIR", str(keyring.parent))
+    monkeypatch.setattr(kube, "KUBECTL_KEYRING", str(keyring))
+    monkeypatch.setattr(kube, "KUBECTL_LIST", str(listing))
+    wsl = Wsl(LocalBash(tmp_path / "home", **stubs), "Ubuntu-24.04")
+
+    def run():
+        if which == "kubectl":
+            Kubectl(wsl, cfg(), lambda _: None).add_repository("v1.31")
+            return
+        source = providers.AptSource(
+            key_url="https://example.invalid/key",
+            keyring=str(keyring),
+            list_file=str(listing),
+            list_line="deb [arch=$ARCH signed-by={keyring}] https://example.invalid/ x main",
+            packages=("x",),
+        )
+        provider = providers.Provider(name="x", title="X", cli="x", apt_source=source)
+        ProviderTools(wsl, cfg(), provider, lambda _: None).add_repository(lambda *a: None)
+
+    return run, keyring, listing
+
+
+# curl -o FILE URL, and gpg --dearmor -o OUT IN.
+CURL = 'while [ "$1" != -o ]; do shift; done; echo "new key" > "$2"'
+GPG = 'while [ "$1" != -o ]; do shift; done; cp "$3" "$2"'
+
+
+@real_bash
+@pytest.mark.parametrize("which", ["kubectl", "provider"])
+def test_script_replaces_the_key_and_the_source(tmp_path, monkeypatch, which):
+    run, keyring, listing = add_source(
+        tmp_path, monkeypatch, which, curl=CURL, gpg=GPG, dpkg="echo amd64"
+    )
+    run()
+    assert keyring.read_text() == "new key\n"
+    assert keyring.stat().st_mode & 0o777 == 0o644
+    assert f"signed-by={keyring}]" in listing.read_text()
+    assert ("stable:/v1.31/deb/ /" if which == "kubectl" else "arch=amd64") in listing.read_text()
+    assert [p.name for p in keyring.parent.iterdir()] == ["k.gpg"]
+
+
+@real_bash
+@pytest.mark.parametrize("which", ["kubectl", "provider"])
+@pytest.mark.parametrize(
+    "curl,gpg",
+    [
+        # Partial output, then an error: gpg alone would accept it.
+        (f"{CURL}; echo 'curl: (18) transfer closed' >&2; exit 18", GPG),
+        (CURL, "echo 'gpg: no valid OpenPGP data found.' >&2; exit 2"),
+    ],
+)
+def test_script_keeps_the_old_repository_when_the_key_fails(
+    tmp_path, monkeypatch, which, curl, gpg
+):
+    run, keyring, listing = add_source(
+        tmp_path, monkeypatch, which, curl=curl, gpg=gpg, dpkg="echo amd64"
+    )
+    with pytest.raises(kube.RepositoryError, match=r"transfer closed|no valid OpenPGP"):
+        run()
+    assert keyring.read_text() == "old key"
+    assert listing.read_text() == "old source"
 
 
 def test_alignment_needs_a_known_server_version():
@@ -124,11 +472,12 @@ def test_alignment_needs_a_known_server_version():
     assert kubectl(runner).align_to_server(None, lambda *a: True, lambda *a: None) is False
 
 
-def test_alignment_does_not_rewrite_the_channel_it_already_uses():
-    runner = FakeRunner()
-    runner.out("kubectl version", version_json("v1.34.0"))
-    runner.out("cat /etc/apt/sources.list.d/kubernetes.list", "stable:/v1.30/deb/ /\n")
-    assert kubectl(runner).align_to_server("v1.30.5", lambda *a: True, lambda *a: None) is False
+def test_an_interrupted_alignment_is_finished():
+    """The source file already names the cluster's channel, but the install
+    from it failed, so kubectl is still the old one."""
+    runner = cluster_machine("v1.34.0", "v1.30.5", source="v1.30")
+    setup(runner)
+    assert runner.ran("'kubectl=1.30.*'")
 
 
 # ── the provider seam ──────────────────────────────────────────────────────
