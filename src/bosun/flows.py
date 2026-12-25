@@ -15,7 +15,7 @@ from . import client, diagnose, distro, engines, providers, provision, recovery,
 from . import keepalive as keepalive_mod
 from . import kube as kube_mod
 from .config import Config
-from .exec import BosunError, Runner, Wsl
+from .exec import BosunError, Runner, Wsl, is_dry_run
 
 Logger = Callable[[str], None]
 Confirm = Callable[[str], bool]
@@ -47,7 +47,7 @@ def up(
     # starts, so on a WSL that has it, it is written here to share the restart.
     keeper = keepalive_mod.KeepAlive(runner, log, home=home)
     keep = cfg.keepalive.get("enabled", True)
-    idle_changed = keep and keeper.uses_setting and keepalive_mod.write_idle_setting(log, home)
+    idle_changed = keep and keeper.uses_setting and keeper.write_setting()
 
     # wsl.conf governs systemd and the default user, and only takes effect on a
     # cold start — so it is written before anything depends on it.
@@ -112,11 +112,13 @@ def up(
         # Older WSL only: dbus-launch is the one command that both satisfies
         # WSL's idle accounting and returns immediately; a minimal image may
         # not ship it.
-        if not keeper.uses_setting and not wsl.ok(
+        needs_dbus = not keeper.uses_setting and not wsl.ok(
             "command -v dbus-launch", user="root", timeout=20
-        ):
+        )
+        if needs_dbus:
             provision.apt_install(wsl, cfg, [keepalive_mod.KEEPALIVE_PACKAGE], log, check=False)
-        keeper.enable(wsl, name)
+        # A dry run only showed that install, so looking again would not find it.
+        keeper.enable(wsl, name, assume_dbus=needs_dbus and is_dry_run(runner))
 
     _summarise(cfg, spec, name, log)
     return 0
@@ -210,6 +212,7 @@ def shrink(
     log: Logger,
     *,
     clean_only: bool = False,
+    prune_all: bool = False,
     vhdx_path: str | None = None,
 ) -> int:
     """Reclaim disk space from the distro's virtual disk."""
@@ -221,7 +224,7 @@ def shrink(
     wsl = Wsl(runner, name)
     provision_ok = distro.is_launchable(runner, name)
     if provision_ok:
-        vhdx.reclaim_inside(wsl, spec, log)
+        vhdx.reclaim_inside(wsl, spec, log, prune_all=prune_all)
     else:
         log(f"{name} will not start; skipping the in-distro cleanup")
 

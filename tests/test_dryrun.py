@@ -21,7 +21,8 @@ import pytest
 from bosun import flows, provision, vhdx
 from bosun.config import resolve
 from bosun.engines import DOCKER
-from bosun.exec import BosunError, DryRunRunner, Result, Wsl
+from bosun.exec import BosunError, DryRunRunner, Result, Wsl, command_line
+from bosun.keepalive import LAUNCHER_NAME, KeepAlive
 from fakes import FakeRunner, healthy_machine
 
 
@@ -193,6 +194,209 @@ def test_vhdx_cleanup_is_never_marked_read_only():
     vhdx.reclaim_inside(wsl, DOCKER, lambda _: None)
     prune = [f for d, f in zip(runner.displays, runner.read_flags, strict=False) if "prune" in d]
     assert not any(prune)
+
+
+# ── the keep-alive ─────────────────────────────────────────────────────────
+#
+# It writes a file and registry values directly, not through a subprocess, so
+# DryRunRunner cannot intercept those: asserting on commands alone misses them.
+
+SETTING_WSL = "WSL version: 3.0.5.0\n"
+DBUS_WSL = "WSL version: 2.1.5.0\n"
+BOTH_PATHS = pytest.mark.parametrize("version", [SETTING_WSL, DBUS_WSL], ids=["setting", "dbus"])
+
+WITHOUT_SETTING = b"# mine\r\n[wsl2]\r\nmemory=8GB\r\n"
+WITH_SETTING = WITHOUT_SETTING + b"[general]\r\ninstanceIdleTimeout=-1\r\n"
+
+
+class Host:
+    """One machine's keep-alive state, and a dry run of a flow against it."""
+
+    def __init__(self, monkeypatch, home, version, *, active, wslconfig=None):
+        self.home = home
+        self.wslconfig = home / ".wslconfig"
+        if wslconfig is not None:
+            self.wslconfig.write_bytes(wslconfig)
+
+        self.values = {LAUNCHER_NAME: "old command"} if active else {}
+        self.registry_writes: list[str] = []
+        host = self
+
+        class RunKey:
+            def get(self, name):
+                return host.values.get(name)
+
+            def set(self, name, command):
+                host.registry_writes.append(f"set {name}")
+                return True
+
+            def delete(self, name):
+                host.registry_writes.append(f"delete {name}")
+                return True
+
+        monkeypatch.setattr("bosun.keepalive.WindowsRunKey", RunKey)
+        monkeypatch.setattr("bosun.keepalive.pathlib.Path.home", lambda: home)
+        monkeypatch.setenv("LOCALAPPDATA", str(home))
+
+        self.inner = healthy_machine().out("wsl.exe --version", version)
+        self.inner.out("Win32_Process", "4242\n" if active else "")
+        self.inner.on("pgrep -f 'dbus-daemon", Result(0 if active else 1))
+        self.before = self.state()
+        self.logs: list[str] = []
+
+    def state(self):
+        files = {p.name: p.read_bytes() for p in self.home.iterdir() if p.is_file()}
+        return files, dict(self.values)
+
+    def up(self):
+        flows.up(dry(self.inner), resolve(), self.logs.append, prompt=False, home=self.home)
+
+    def keepalive(self, action):
+        flows.keepalive(dry(self.inner), resolve(), self.logs.append, action)
+
+    def would(self, text):
+        return [line for line in self.logs if line.startswith("[dry-run] would") and text in line]
+
+    def assert_untouched(self):
+        assert self.state() == self.before
+        assert self.registry_writes == []
+        assert self.inner.spawned == []
+        for forbidden in ("Stop-Process", "dbus-launch true", "pkill", "--shutdown"):
+            assert not self.inner.ran(forbidden), f"dry run executed: {forbidden}"
+        assert all(self.inner.read_flags)
+
+        for line in self.logs:
+            if line.startswith("[dry-run]"):
+                continue
+            for claim in (
+                "set [general]",
+                "removed",
+                "registered: ",
+                "stopped",
+                "armed the",
+                "keep-alive armed",
+                "released",
+                "takes effect",
+                "idle the distro out",
+            ):
+                assert claim not in line, f"claims a change that was not made: {line}"
+
+
+@pytest.fixture
+def home(tmp_path):
+    path = tmp_path / "home"
+    path.mkdir()
+    return path
+
+
+@BOTH_PATHS
+@pytest.mark.parametrize("active", [False, True], ids=["inactive", "active"])
+@pytest.mark.parametrize(
+    "wslconfig", [None, WITHOUT_SETTING, WITH_SETTING], ids=["no-file", "unset", "set"]
+)
+@pytest.mark.parametrize("command", ["up", "on", "off"])
+def test_keepalive_is_untouched_under_dry_run(
+    monkeypatch, home, version, active, wslconfig, command
+):
+    host = Host(monkeypatch, home, version, active=active, wslconfig=wslconfig)
+    if command == "up":
+        host.up()
+    else:
+        host.keepalive(command)
+    host.assert_untouched()
+
+
+@pytest.mark.parametrize("wslconfig", [None, WITHOUT_SETTING], ids=["no-file", "unset"])
+def test_dry_up_shows_the_setting_once_and_the_restart_it_causes(
+    monkeypatch, home, capsys, wslconfig
+):
+    host = Host(monkeypatch, home, SETTING_WSL, active=False, wslconfig=wslconfig)
+    host.up()
+    assert len(host.would("set [general] instanceIdleTimeout=-1")) == 1
+    assert "[dry-run] wsl.exe --shutdown" in capsys.readouterr().out
+    assert not any("already set" in line for line in host.logs)
+
+
+def test_dry_up_shows_no_restart_when_the_setting_is_there(monkeypatch, home, capsys):
+    host = Host(monkeypatch, home, SETTING_WSL, active=False, wslconfig=WITH_SETTING)
+    host.up()
+    assert not host.would("")
+    assert "--shutdown" not in capsys.readouterr().out
+
+
+def test_dry_on_shows_the_setting_and_the_retired_supervisor(monkeypatch, home):
+    host = Host(monkeypatch, home, SETTING_WSL, active=True)
+    host.keepalive("on")
+    assert len(host.would("")) == 4
+    for text in ("set [general]", "stop the", "remove the logon item", "release the distro"):
+        assert host.would(text), text
+
+
+@pytest.mark.parametrize("command", ["up", "on"])
+def test_dry_enable_shows_what_the_dbus_path_would_start(monkeypatch, home, command):
+    host = Host(monkeypatch, home, DBUS_WSL, active=False)
+    if command == "up":
+        host.up()
+    else:
+        host.keepalive("on")
+    assert len(host.would("")) == 3
+    assert not any("supervisor running" in line for line in host.logs)
+    for text in ("arm the", "register the logon item", "start the"):
+        assert host.would(text), text
+
+
+def test_dry_up_assumes_the_dbus_package_it_would_have_installed(monkeypatch, home):
+    """The install is skipped, so probing again would only find it missing."""
+    host = Host(monkeypatch, home, DBUS_WSL, active=False)
+    host.inner.on("command -v dbus-launch", Result(1))
+    host.up()
+    assert not any("dbus-launch is missing" in line for line in host.logs)
+    assert host.would("arm the")
+
+
+def test_dry_on_reports_an_active_dbus_keepalive_as_it_is(monkeypatch, home):
+    host = Host(monkeypatch, home, DBUS_WSL, active=True)
+    host.values[LAUNCHER_NAME] = command_line(
+        KeepAlive(host.inner, host.logs.append).supervisor_command("Ubuntu-24.04")
+    )
+    host.keepalive("on")
+    assert not host.would("")
+
+
+@BOTH_PATHS
+def test_dry_off_shows_what_it_would_undo(monkeypatch, home, version):
+    host = Host(monkeypatch, home, version, active=True, wslconfig=WITH_SETTING)
+    host.keepalive("off")
+    for text in ("stop the", "remove the logon item", "release the distro"):
+        assert len(host.would(text)) == 1, text
+    assert len(host.would("remove [general]")) == (1 if version == SETTING_WSL else 0)
+
+
+@BOTH_PATHS
+def test_dry_off_shows_nothing_when_there_is_nothing_to_undo(monkeypatch, home, version):
+    host = Host(monkeypatch, home, version, active=False)
+    host.keepalive("off")
+    assert not host.would("")
+
+
+def test_dry_supervise_neither_loops_nor_writes_its_log(monkeypatch, home):
+    host = Host(monkeypatch, home, DBUS_WSL, active=False)
+    # Without the guard the loop polls forever; fail on the first wait instead.
+    monkeypatch.setattr("bosun.keepalive.time.sleep", lambda _s: pytest.fail("supervising"))
+    host.keepalive("supervise")
+    assert host.would("supervise")
+    host.assert_untouched()
+
+
+def test_stopping_the_supervisor_is_not_marked_read_only():
+    runner = FakeRunner().out("Win32_Process", "4242\n")
+    assert KeepAlive(runner, lambda _: None).stop_supervisor() is True
+    stops = [
+        flag
+        for shown, flag in zip(runner.displays, runner.read_flags, strict=True)
+        if "Stop-Process" in shown
+    ]
+    assert stops == [False]
 
 
 # ── the Windows side of the endpoint ───────────────────────────────────────

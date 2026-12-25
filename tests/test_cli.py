@@ -94,3 +94,21 @@ def test_version_flag(capsys):
         parse(["--version"])
     assert exc.value.code == 0
     assert "bosun" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("clean_only", [[], ["--clean-only"]])
+@pytest.mark.parametrize(("flag", "expected"), [([], False), (["--prune-all"], True)])
+def test_prune_all_reaches_the_shrink_flow(monkeypatch, clean_only, flag, expected):
+    seen = {}
+    monkeypatch.setattr(cli.flows, "shrink", lambda *_a, **kwargs: seen.update(kwargs) or 0)
+    assert cli.main(["shrink", *clean_only, *flag]) == 0
+    assert seen["prune_all"] is expected
+    assert seen["clean_only"] is bool(clean_only)
+
+
+def test_shrink_help_says_what_prune_all_removes(capsys):
+    with pytest.raises(SystemExit):
+        parse(["shrink", "--help"])
+    text = " ".join(capsys.readouterr().out.split())
+    assert "stopped containers" in text
+    assert "all images no container uses" in text

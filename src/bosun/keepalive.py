@@ -74,7 +74,7 @@ from dataclasses import dataclass
 from typing import Protocol
 
 from . import wslconf
-from .exec import Runner, Wsl, command_line
+from .exec import Runner, Wsl, command_line, is_dry_run
 
 # The .wslconfig key that keeps an idle instance running. See the module doc.
 IDLE_SECTION = "general"
@@ -117,9 +117,15 @@ def idle_setting_present(home: pathlib.Path | None = None) -> bool:
 
 
 def write_idle_setting(
-    log: Callable[[str], None], home: pathlib.Path | None = None, *, enabled: bool = True
+    log: Callable[[str], None],
+    home: pathlib.Path | None = None,
+    *,
+    enabled: bool = True,
+    dry_run: bool = False,
 ) -> bool:
     """Set (or remove) the idle timeout in .wslconfig. Returns True when changed.
+
+    With ``dry_run`` the file is left alone and True means it would change.
 
     Edited in place with the same section-preserving editor as wsl.conf: this
     file also carries memory, networking and DNS settings bosun must not touch.
@@ -132,6 +138,10 @@ def write_idle_setting(
         wanted = wslconf.remove_key(current, IDLE_SECTION, IDLE_KEY)
     if wanted == current or (not current and not enabled):
         return False
+    if dry_run:
+        verb = "set" if enabled else "remove"
+        log(f"[dry-run] would {verb} [{IDLE_SECTION}] {IDLE_KEY}={IDLE_NEVER} in {path}")
+        return True
     path.write_text(wanted, encoding="utf-8")
     verb = "set" if enabled else "removed"
     log(f"{verb} [{IDLE_SECTION}] {IDLE_KEY}={IDLE_NEVER} in {path}")
@@ -245,7 +255,11 @@ def log_path() -> pathlib.Path:
 
 @dataclass
 class KeepAlive:
-    """Holds the distro open, now and after every logon."""
+    """Holds the distro open, now and after every logon.
+
+    Under a dry run each write below logs what it would do and reports that it
+    did nothing, so no caller goes on to announce a change that was not made.
+    """
 
     runner: Runner
     log: Callable[[str], None]
@@ -257,6 +271,14 @@ class KeepAlive:
         if self.registry is None:
             self.registry = WindowsRunKey()
         self._uses_setting: bool | None = None
+        self._setting_pending = False
+
+    @property
+    def dry_run(self) -> bool:
+        return is_dry_run(self.runner)
+
+    def _would(self, action: str) -> None:
+        self.log(f"[dry-run] would {action}")
 
     @property
     def uses_setting(self) -> bool:
@@ -264,6 +286,18 @@ class KeepAlive:
         if self._uses_setting is None:
             self._uses_setting = idle_setting_supported(self.runner)
         return self._uses_setting
+
+    def write_setting(self, *, enabled: bool = True) -> bool:
+        """Set (or remove) the .wslconfig key. True when it changed, or would.
+
+        ``bosun up`` gets here twice. A dry run leaves the file as it was, so
+        the second call finds the same change again; it is shown only once.
+        """
+        if self._setting_pending:
+            return True
+        changed = write_idle_setting(self.log, self.home, enabled=enabled, dry_run=self.dry_run)
+        self._setting_pending = changed and self.dry_run
+        return changed
 
     # ── arming ────────────────────────────────────────────────────────────
     @staticmethod
@@ -297,6 +331,9 @@ class KeepAlive:
 
     def arm(self, distro: str) -> bool:
         """Start the distro if needed and leave a session bus holding it."""
+        if self.dry_run:
+            self._would(f"arm the keep-alive in {distro}")
+            return False
         result = self._try_arm(distro)
         if result.returncode not in (0, ARMED_NOW):
             self.log(
@@ -311,6 +348,9 @@ class KeepAlive:
         Deliberately does not stop the distro: something else may be using it,
         and turning the keep-alive off only means "stop holding this open".
         """
+        if self.dry_run:
+            self._would(f"release the distro: {distro}")
+            return False
         return self.runner.run(
             ["wsl.exe", "-d", distro, "--exec", "bash", "-c", f"pkill -f '{KEEPALIVE_MARKER}'"],
             timeout=60,
@@ -339,18 +379,30 @@ class KeepAlive:
         return self.registry.get(LAUNCHER_NAME) is not None
 
     def register(self, distro: str) -> bool:
-        if not self.registry.set(LAUNCHER_NAME, command_line(self.supervisor_command(distro))):
+        command = command_line(self.supervisor_command(distro))
+        if self.dry_run:
+            if self.registry.get(LAUNCHER_NAME) != command:
+                self._would(f"register the logon item: {LAUNCHER_NAME}")
+            return False
+        if not self.registry.set(LAUNCHER_NAME, command):
             self.log("warning: could not register the logon item")
             return False
         self.log(f"logon item registered: {LAUNCHER_NAME}")
         return True
 
     def unregister(self) -> bool:
+        if self.dry_run:
+            if self.is_registered():
+                self._would(f"remove the logon item: {LAUNCHER_NAME}")
+            return False
         return self.registry.delete(LAUNCHER_NAME)
 
     # ── the supervisor process ────────────────────────────────────────────
-    def _process_query(self, tail: str) -> str:
+    def _process_query(self, tail: str, *, read_only: bool = True) -> str:
         """Find the running supervisor by command line, via PowerShell CIM.
+
+        ``tail`` is what to do with the match; pass ``read_only=False`` when it
+        does more than report it.
 
         Matched on its arguments rather than a pid file: a pid file goes stale
         across a crash or a reboot and would report a supervisor that stopped
@@ -370,7 +422,7 @@ class KeepAlive:
         result = self.runner.run(
             ["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", script],
             timeout=60,
-            read_only=True,
+            read_only=read_only,
         )
         return result.out if result.ok else ""
 
@@ -381,12 +433,20 @@ class KeepAlive:
         """Run the supervisor now, so setup does not require a logon to take effect."""
         if self.supervisor_running():
             return True
+        if self.dry_run:
+            self._would("start the keep-alive supervisor")
+            return False
         return self.runner.spawn(self.supervisor_command(distro))
 
     def stop_supervisor(self) -> bool:
         if not self.supervisor_running():
             return False
-        self._process_query("ForEach-Object { Stop-Process -Id $_.ProcessId -Force }")
+        if self.dry_run:
+            self._would("stop the keep-alive supervisor")
+            return False
+        self._process_query(
+            "ForEach-Object { Stop-Process -Id $_.ProcessId -Force }", read_only=False
+        )
         return True
 
     # ── the loop ──────────────────────────────────────────────────────────
@@ -407,6 +467,10 @@ class KeepAlive:
         Runs with no console and nobody reading stdout, so every observation
         goes to the log file.
         """
+        if self.dry_run:
+            # Every arm would be skipped and look like a success, forever.
+            self._would(f"supervise {distro}, logging to {log_path()}")
+            return 0
         self.note(f"supervisor started for {distro}")
         armed = False
         attempts = 0
@@ -444,26 +508,32 @@ class KeepAlive:
         if wsl is not None and distro is not None and self.is_armed(wsl):
             self.disarm(distro)
 
-    def enable(self, wsl: Wsl, distro: str) -> bool:
+    def enable(self, wsl: Wsl, distro: str, *, assume_dbus: bool = False) -> bool:
         """Hold the distro open now, and again after every logon.
 
         Returns True when .wslconfig changed, which only takes effect after the
-        WSL VM restarts — the caller decides whether to do that.
+        WSL VM restarts — the caller decides whether to do that. Under a dry
+        run, True means it would change.
+
+        ``assume_dbus`` skips the check for dbus-launch: for a dry run whose
+        caller has only shown the install that would provide it.
         """
         if self.uses_setting:
-            changed = write_idle_setting(self.log, self.home)
+            changed = self.write_setting()
             self._retire_legacy(wsl, distro)
-            if changed:
+            if changed and self.dry_run:
+                pass  # shown by write_setting; nothing has taken effect
+            elif changed:
                 self.log("keep-alive takes effect after 'wsl --shutdown'")
             else:
                 self.log(f"keep-alive: {IDLE_KEY}={IDLE_NEVER} already set in .wslconfig")
             return changed
 
-        self._enable_legacy(wsl, distro)
+        self._enable_legacy(wsl, distro, assume_dbus=assume_dbus)
         return False
 
-    def _enable_legacy(self, wsl: Wsl, distro: str) -> None:
-        if not wsl.ok("command -v dbus-launch", user="root", timeout=20):
+    def _enable_legacy(self, wsl: Wsl, distro: str, *, assume_dbus: bool) -> None:
+        if not assume_dbus and not wsl.ok("command -v dbus-launch", user="root", timeout=20):
             self.log(
                 f"warning: dbus-launch is missing; install {KEEPALIVE_PACKAGE} in the distro, "
                 "or the endpoint will stop answering about a minute after this run."
@@ -486,7 +556,7 @@ class KeepAlive:
         re-arms within the poll interval and the command looks like it did
         nothing.
         """
-        if self.uses_setting and write_idle_setting(self.log, self.home, enabled=False):
+        if self.uses_setting and self.write_setting(enabled=False) and not self.dry_run:
             self.log("WSL will idle the distro out again after the next 'wsl --shutdown'")
         if self.stop_supervisor():
             self.log("supervisor stopped")
@@ -494,7 +564,8 @@ class KeepAlive:
             self.log("logon item removed")
         if wsl is not None and distro is not None and self.is_armed(wsl):
             self.disarm(distro)
-            self.log("released the distro; WSL will idle it out in about a minute")
+            if not self.dry_run:
+                self.log("released the distro; WSL will idle it out in about a minute")
 
     def describe(self, wsl: Wsl | None, running: bool) -> str:
         """Report what is actually true, not what was attempted.
