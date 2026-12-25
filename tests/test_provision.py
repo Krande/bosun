@@ -12,11 +12,18 @@ retry behaviour rather than any particular way of detecting contention.
 
 from __future__ import annotations
 
+import dataclasses
+import json
+import os
+import pathlib
+import shlex
+import shutil
+
 import pytest
 
-from bosun import provision
+from bosun import daemonjson, provision
 from bosun.config import resolve
-from bosun.exec import BosunError, Result, Wsl
+from bosun.exec import BosunError, Result, SubprocessRunner, Wsl
 from fakes import FakeRunner
 
 LOCKED = Result(
@@ -284,3 +291,90 @@ def test_a_failed_backup_stops_the_write():
     with pytest.raises(BosunError, match="No space left"):
         configure(runner)
     assert not runner.ran("write ")
+
+
+def test_daemon_json_that_does_not_parse_is_left_alone():
+    runner = FakeRunner().out(f"cat {DAEMON_JSON}", '{"debug": true,}').missing(DROP_IN)
+    with pytest.raises(BosunError, match="line 1 column"):
+        configure(runner)
+    assert all(runner.read_flags), "something was written"
+
+
+@pytest.fixture
+def local_distro(tmp_path, monkeypatch):
+    """The real runner, with a wsl.exe on PATH that runs its command right here.
+
+    Except that the systemd drop-in, which is outside tmp_path, is always correct.
+    """
+    if os.name == "nt" or shutil.which("bash") is None:
+        pytest.skip("needs a native bash")
+    bindir = tmp_path / "bin"
+    bindir.mkdir()
+    shim = bindir / "wsl.exe"
+    drop_in = tmp_path / "drop-in"
+    drop_in.write_text(daemonjson.systemd_override(DOCKER))
+    shim.write_text(
+        '#!/bin/bash\nwhile [ "$1" != -- ]; do shift; done\nshift\n'
+        f'[ "$*" = "cat {DROP_IN}" ] && exec cat {shlex.quote(str(drop_in))}\n'
+        'exec "$@"\n'
+    )
+    shim.chmod(0o755)
+    monkeypatch.setenv("PATH", str(bindir), prepend=os.pathsep)
+    return Wsl(SubprocessRunner(), "Ubuntu-24.04")
+
+
+@pytest.mark.parametrize(
+    ("mark", "encoding"),
+    [(b"\xef\xbb\xbf", "utf-8"), (b"\xff\xfe", "utf-16-le"), (b"\xfe\xff", "utf-16-be")],
+)
+def test_marked_daemon_json_keeps_its_keys_from_file_to_file(
+    local_distro, tmp_path, monkeypatch, mark, encoding
+):
+    path = tmp_path / "daemon.json"
+    text = '{"data-root": "/d\u00f8", "registry-mirrors": ["https://mirror.example"]}'
+    original = mark + text.encode(encoding)
+    path.write_bytes(original)
+    monkeypatch.setattr(local_distro, "write_file", write_locally(tmp_path))
+    spec = dataclasses.replace(DOCKER, daemon_json=str(path))
+
+    def run(cfg):
+        return provision.configure_daemon(local_distro, cfg, spec, lambda _: None)
+
+    assert run(resolve()) is True
+    first = json.loads(path.read_bytes())
+    assert first["data-root"] == "/d\u00f8"
+    assert first["registry-mirrors"] == ["https://mirror.example"]
+    assert first["hosts"]
+
+    # What it says is now right, so putting the mark back changes nothing.
+    marked = mark + path.read_text("utf-8").encode(encoding)
+    path.write_bytes(marked)
+    assert run(resolve()) is False
+    assert path.read_bytes() == marked
+
+    # A later change keeps the first backup.
+    assert run(resolve(overrides={"engine": {"port": 2999}})) is True
+    assert (tmp_path / "daemon.json.bosun.bak").read_bytes() == original
+    assert not (tmp_path / "daemon.json.bosun.bak.tmp").exists()
+
+
+def write_locally(tmp_path):
+    """write_file without the chown to root, which needs root."""
+
+    def write(path, content, **_):
+        assert path.startswith(str(tmp_path))
+        pathlib.Path(path).write_text(content, "utf-8")
+        return Result(0)
+
+    return write
+
+
+def test_invalid_bytes_are_an_error_not_a_guess(local_distro, tmp_path, monkeypatch):
+    monkeypatch.setattr(local_distro, "write_file", write_locally(tmp_path))
+    path = tmp_path / "daemon.json"
+    path.write_bytes(b'{"data-root": "/d\xf8"}')
+    spec = dataclasses.replace(DOCKER, daemon_json=str(path))
+    with pytest.raises(BosunError, match="not valid UTF-8 text: line 1 column 18"):
+        provision.configure_daemon(local_distro, resolve(), spec, lambda _: None)
+    assert path.read_bytes() == b'{"data-root": "/d\xf8"}'
+    assert not (tmp_path / "daemon.json.bosun.bak").exists()

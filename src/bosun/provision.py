@@ -244,6 +244,11 @@ def ensure_engine(wsl: Wsl, cfg: Config, spec: EngineSpec, log: Callable[[str], 
         raise BosunError(f"{spec.name} still not on PATH after installation")
 
 
+def check_daemon_json(wsl: Wsl, spec: EngineSpec) -> None:
+    """Raise BosunError when the live daemon.json cannot be read or parsed."""
+    daemonjson.parse(wsl.read_existing_bytes(spec.daemon_json), spec.daemon_json)
+
+
 def configure_daemon(wsl: Wsl, cfg: Config, spec: EngineSpec, log: Callable[[str], None]) -> bool:
     """Write daemon.json and the systemd drop-in. Returns True when changed.
 
@@ -253,8 +258,9 @@ def configure_daemon(wsl: Wsl, cfg: Config, spec: EngineSpec, log: Callable[[str
     override_dir = f"/etc/systemd/system/{spec.service}.service.d"
     override_path = f"{override_dir}/bosun.conf"
 
-    # Both read before either is written, so a failed read changes nothing.
-    current = wsl.read_existing_file(spec.daemon_json)
+    # Both read before either is written, so a failed read changes nothing. Nor
+    # does a daemon.json that does not parse: needs_update raises.
+    current = wsl.read_existing_bytes(spec.daemon_json)
     current_override = wsl.read_existing_file(override_path)
     changed = False
 
@@ -263,7 +269,15 @@ def configure_daemon(wsl: Wsl, cfg: Config, spec: EngineSpec, log: Callable[[str
         wsl.sh(f"mkdir -p {spec.daemon_dir()}", user="root", timeout=15)
         if current.strip():
             backup = f"{spec.daemon_json}.bosun.bak"
-            res = wsl.sh(f"cp {spec.daemon_json} {backup}", user="root", timeout=15)
+            # The first backup is the file from before bosun, so it is kept.
+            # Moved into place, so a copy cut short never passes for it.
+            res = wsl.sh(
+                f"[ -e {backup} ] || "
+                f"{{ cp {spec.daemon_json} {backup}.tmp && mv {backup}.tmp {backup}; }}",
+                user="root",
+                timeout=15,
+                display=f"cp {spec.daemon_json} {backup} (unless it exists)",
+            )
             if not res.ok:
                 raise BosunError(
                     f"could not back up {spec.daemon_json} to {backup}, so it was left as is: "

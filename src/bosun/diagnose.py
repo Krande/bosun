@@ -15,11 +15,11 @@ from __future__ import annotations
 import sys
 from dataclasses import dataclass
 
-from . import client, provision
+from . import client, daemonjson, provision
 from . import distro as distro_mod
 from .config import Config
 from .engines import EngineSpec
-from .exec import Runner, Wsl, have
+from .exec import BosunError, Runner, Wsl, have
 
 
 @dataclass(frozen=True)
@@ -89,13 +89,20 @@ def run_checks(runner: Runner, cfg: Config, spec: EngineSpec) -> list[Check]:
         )
     )
 
-    daemon_cfg = wsl.read_file(spec.daemon_json)
+    # A missing file is fine when nothing is exposed. One that cannot be read or
+    # parsed never is: 'bosun up' stops at it, and so may the engine.
+    problem = ""
+    try:
+        daemon_cfg = wsl.read_existing_bytes(spec.daemon_json)
+        daemonjson.parse(daemon_cfg, spec.daemon_json)
+    except BosunError as exc:
+        daemon_cfg, problem = b"", str(exc)
     checks.append(
         Check(
             f"{spec.daemon_json} present",
             bool(daemon_cfg.strip()),
-            "",
-            required=cfg.expose != "unix",
+            problem,
+            required=bool(problem) or cfg.expose != "unix",
         )
     )
 

@@ -4,9 +4,12 @@ from __future__ import annotations
 
 import json
 
+import pytest
+
 from bosun import daemonjson
 from bosun.config import resolve
 from bosun.engines import DOCKER
+from bosun.exec import BosunError
 
 
 def cfg(**engine):
@@ -69,11 +72,56 @@ def test_update_needed_when_port_changes():
     assert daemonjson.needs_update(rendered, cfg(port=2999), DOCKER)
 
 
-def test_malformed_json_is_treated_as_empty():
-    assert daemonjson.parse("{not json") == {}
-    assert daemonjson.parse("") == {}
-    assert daemonjson.parse("[1, 2]") == {}
-    assert daemonjson.needs_update("{not json", cfg(), DOCKER)
+MARKED = {
+    "utf-8": b"\xef\xbb\xbf",
+    "utf-16-le": b"\xff\xfe",
+    "utf-16-be": b"\xfe\xff",
+}
+
+
+@pytest.mark.parametrize("encoding", MARKED)
+@pytest.mark.parametrize("text", ["{}", '{"data-root": "/d\u00f8/\u65e5"}'])
+def test_a_byte_order_mark_is_accepted(encoding, text):
+    raw = MARKED[encoding] + text.encode(encoding)
+    assert daemonjson.parse(raw) == json.loads(text)
+
+
+@pytest.mark.parametrize("encoding", MARKED)
+def test_a_mark_alone_does_not_need_an_update(encoding):
+    raw = MARKED[encoding] + daemonjson.render("", cfg(), DOCKER).encode(encoding)
+    assert not daemonjson.needs_update(raw, cfg(), DOCKER)
+
+
+@pytest.mark.parametrize("raw", [b"", b" \r\n", b"null", *MARKED.values()])
+def test_what_docker_reads_as_no_settings_is_empty(raw):
+    assert daemonjson.parse(raw) == {}
+
+
+def test_duplicate_keys_count_as_they_do_for_docker():
+    assert daemonjson.parse(b'{"data-root": "/a", "data-root": "/b"}') == {"data-root": "/b"}
+    raw = b'{"log-opts": {"a": "1", "b": "1"}, "log-opts": {"b": "2"}}'
+    assert daemonjson.parse(raw) == {"log-opts": {"a": "1", "b": "2"}}
+
+
+@pytest.mark.parametrize(
+    ("raw", "reason"),
+    [
+        (b"{not json", "line 1 column 2"),
+        (b'\n{\n  "debug": true,\n  oops\n}', "line 4 column 3"),
+        (b'\xef\xbb\xbf{"debug" true}', "line 1 column 10"),
+        (b"[1, 2]", "not a JSON object"),
+        (b'{"a": NaN}', "NaN"),
+        (b'{\n"data-root": "/d\xf8"}', "UTF-8 text: line 2 column 17"),
+        ('{"a": 1}'.encode("utf-16-le"), "line 1 column 2"),
+        (b"\xff\xfe" + '{"a": 1}'.encode("utf-16-le") + b"\n", "UTF-16-LE text: line 1 column 9"),
+    ],
+)
+def test_other_content_is_an_error_that_says_where(raw, reason):
+    for call in (daemonjson.needs_update, daemonjson.render):
+        with pytest.raises(BosunError) as caught:
+            call(raw, cfg(), DOCKER)
+        assert DOCKER.daemon_json in str(caught.value)
+        assert reason in str(caught.value)
 
 
 def test_render_is_valid_json():
