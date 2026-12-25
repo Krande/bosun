@@ -320,6 +320,15 @@ client half to `%USERPROFILE%\.docker`. The CA key and server key never leave
 the distro. Subjects come from `[tls]`, and the defaults name no person,
 organisation or country.
 
+`bosun up` reuses the certificates while they are good. It signs new ones with
+the same CA, and restarts the engine once to load them, when they expire within
+30 days, do not match their keys or the CA, or when `host` or the names in
+`[tls]` changed. A specific `host` is added to the server certificate's names
+for you. A new CA is made only when the old one is expiring or unusable.
+
+If the export directory already holds the `ca.pem`, `cert.pem` or `key.pem` of
+another CA, they are kept beside the new ones as `ca.pem.bosun.bak.1` and so on.
+
 ## Privileges
 
 bosun doesn't create a sudoers drop-in and doesn't ask for a Linux password to

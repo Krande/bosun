@@ -65,14 +65,22 @@ def up(
     provision.ensure_engine(wsl, cfg, spec, log)
 
     cert_dir: pathlib.Path | None = None
+    certs_changed = False
     if cfg.tls_enabled:
         provision.apt_install(wsl, cfg, ["openssl"], log)
-        tls.generate(wsl, cfg, log)
+        certs_changed = tls.generate(wsl, cfg, log)
         cert_dir = tls.export_to_windows(wsl, cfg, spec, log, home)
 
     daemon_changed = provision.configure_daemon(wsl, cfg, spec, log)
-    if daemon_changed or not provision.wait_for_engine(wsl, spec, log, attempts=1, delay=0):
+    # The daemon reads its certificate only when it starts.
+    if (
+        daemon_changed
+        or certs_changed
+        or not provision.wait_for_engine(wsl, spec, log, attempts=1, delay=0)
+    ):
         provision.restart_engine(wsl, spec, log)
+        if certs_changed:
+            tls.mark_loaded(wsl, cfg, log)
 
     # Group membership is only read at login, so a change here means the distro
     # has to be restarted before the user can reach the socket without root.
