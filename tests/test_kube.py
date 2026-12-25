@@ -246,11 +246,78 @@ def test_a_kubectl_still_out_of_skew_is_warned_about():
     assert any("warning" in line and "v1.34.0" in line for line in logs)
 
 
-def test_a_held_kubectl_is_an_error_before_anything_changes():
+def test_a_held_kubectl_is_noticed_before_anything_changes():
     runner = cluster_machine("v1.34.0", "v1.30.5").out("showhold", "kubectl\n")
-    with pytest.raises(BosunError, match="on hold"):
-        setup(runner)
+    logs = setup(runner)
+    assert any("warning" in line and "on hold" in line for line in logs)
     assert not runner.ran("pkgs.k8s.io")
+    assert not runner.ran("apt-get")
+
+
+# What breaks the switch, as (rule, result, text the warning has to contain).
+SWITCH_FAILURES = {
+    "held": ("showhold", Result(0, "kubectl\n"), "sudo apt-mark unhold kubectl"),
+    "update": ("update -y", Result(100, "", "no route to mirror"), "no route to mirror"),
+    "install": ("'kubectl=", Result(100, "", "no such version"), "no such version"),
+}
+
+
+def run_up(runner, home, **kw):
+    logs: list[str] = []
+    code = flows.up(runner, cfg(enabled=True, **kw), logs.append, prompt=False, home=home)
+    return code, logs
+
+
+@pytest.mark.parametrize("failure", SWITCH_FAILURES)
+@pytest.mark.parametrize("channel", ["", "v1.30"], ids=["aligned", "explicit"])
+def test_up_finishes_when_an_installed_kubectl_cannot_be_switched(
+    failure, channel, tmp_path, monkeypatch
+):
+    monkeypatch.setattr("bosun.client.have", lambda _n: True)
+    enabled: list[str] = []
+    monkeypatch.setattr(
+        "bosun.keepalive.KeepAlive.enable", lambda _self, _wsl, name: enabled.append(name)
+    )
+    rule, result, reason = SWITCH_FAILURES[failure]
+    runner = cluster_machine("v1.34.0", "v1.30.5", source="v1.34").on(rule, result)
+
+    code, logs = run_up(runner, tmp_path, channel=channel)
+
+    assert code == 0
+    assert "Done." in logs
+    assert enabled == ["Ubuntu-24.04"]
+    (warning,) = [line for line in logs if line.startswith("warning")]
+    assert "kubectl stays at v1.34.0" in warning
+    assert "v1.30 channel" in warning
+    assert reason in warning
+
+
+@pytest.mark.parametrize("failure", SWITCH_FAILURES)
+@pytest.mark.parametrize("channel", ["", "v1.30"], ids=["aligned", "explicit"])
+def test_a_failed_switch_is_tried_again_by_the_next_run(failure, channel):
+    rule, result, _ = SWITCH_FAILURES[failure]
+    runner = cluster_machine("v1.34.0", "v1.30.5", source="v1.34").on(rule, result)
+    setup(runner, channel=channel)
+    if runner.ran("stable:/v1.30/"):  # the source file was replaced before it failed
+        runner.out("cat /etc/apt/sources.list.d/kubernetes.list", "stable:/v1.30/deb/ /\n")
+
+    runner.rules.remove((rule, result))
+    logs = setup(runner, channel=channel)
+    assert any("installed (v1.30.9)" in line for line in logs)
+    assert not any("warning" in line for line in logs)
+
+
+@pytest.mark.parametrize("failure", ["update", "install"])
+@pytest.mark.parametrize("channel", ["", "v1.30"], ids=["stable", "explicit"])
+def test_up_fails_when_kubectl_is_missing_and_cannot_be_installed(
+    failure, channel, tmp_path, monkeypatch
+):
+    monkeypatch.setattr("bosun.client.have", lambda _n: True)
+    rule, result, reason = SWITCH_FAILURES[failure]
+    runner = cluster_machine("v1.34.0", None).on(rule, result)
+    runner.on("command -v kubectl", Result(1))
+    with pytest.raises(BosunError, match=reason):
+        run_up(runner, tmp_path, channel=channel)
 
 
 def test_a_held_kubectl_that_need_not_change_is_fine():

@@ -299,10 +299,27 @@ class Kubectl:
             )
         return client
 
+    def _switch(self, client: str | None, channel: str, apt_install, apt_update) -> str | None:
+        """Move an installed kubectl, now at ``client``, to ``channel``'s minor.
+
+        A failure is a warning, not an error: the installed kubectl still works
+        as well as it did before, and the next setup tries again. Returns the
+        version kubectl reports afterwards; None when it failed or is unknown.
+        """
+        try:
+            return self._install_from(channel, apt_install, apt_update)
+        except BosunError as exc:
+            self.log(
+                f"warning: kubectl stays at {client or 'its present version'}; "
+                f"switching it to the {channel} channel failed: {exc}"
+            )
+            return None
+
     def ensure_installed(self, apt_install, apt_update) -> None:
         """Install kubectl if missing, or switch it to a changed explicit channel.
 
-        Takes the apt helpers as arguments.
+        Raises when kubectl is missing and cannot be installed; a failed switch
+        is only a warning. Takes the apt helpers as arguments.
         """
         configured = self.configured_channel()
         if not self.installed():
@@ -319,20 +336,21 @@ class Kubectl:
         # the source file and then failed to install from it.
         if configured != self.current_channel() or channel_of(client) not in (None, configured):
             self.log(f"switching kubectl to the configured {configured} channel")
-            self._install_from(configured, apt_install, apt_update)
+            self._switch(client, configured, apt_install, apt_update)
 
     def align_to_server(self, server_version: str | None, apt_install, apt_update) -> bool:
         """Switch kubectl to the cluster's minor when out of skew. True when it did.
 
         Managed offerings trail upstream stable deliberately, so the newest
-        kubectl is routinely too new for the cluster you actually have.
+        kubectl is routinely too new for the cluster you actually have. A failed
+        switch is only a warning.
         """
         channel = channel_of(server_version)
         if channel is None:
             return False
 
-        # The channel rather than the client: ensure_installed has applied it,
-        # or in a dry run only said that it would.
+        # The channel rather than the client: ensure_installed has applied it or
+        # warned that it could not, or in a dry run only said that it would.
         configured = self.configured_channel()
         if configured is not None:
             if not within_skew(configured, server_version):
@@ -351,13 +369,7 @@ class Kubectl:
             f"kubectl {client} is out of skew with the cluster ({server_version}); "
             f"switching to the {channel} channel"
         )
-        try:
-            client = self._install_from(channel, apt_install, apt_update)
-        except RepositoryError as exc:
-            # The installed kubectl still works as well as it did before, and
-            # not every server version has a channel.
-            self.log(f"warning: kubectl stays at {client}: {exc}")
-            return False
+        client = self._switch(client, channel, apt_install, apt_update)
         return client is not None and within_skew(client, server_version)
 
 

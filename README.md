@@ -246,8 +246,9 @@ Two things it handles that are easy to get wrong:
 To choose the version yourself, set `channel = "v1.31"` under `[kubernetes]`.
 Setup switches an installed kubectl when the channel changes, and an explicit
 channel wins over the cluster's version: bosun then only warns about the skew. A
-kubectl package on hold (`apt-mark hold`) is never changed; when it would have
-to be, setup stops with an error.
+kubectl package on hold (`apt-mark hold`) is never changed. When an installed
+kubectl cannot be switched, because of a hold or because apt fails, setup warns,
+keeps the version you have and tries again on the next run.
 
 Installs run as root, then the credential directories are handed back to your
 Linux user. A root-owned `~/.kube/config` is invisible from the shell you type
