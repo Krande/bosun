@@ -8,6 +8,7 @@ from bosun import diagnose
 from bosun.config import resolve
 from bosun.diagnose import Check
 from bosun.engines import DOCKER
+from bosun.exec import Result
 from fakes import FakeRunner, healthy_machine
 
 
@@ -47,6 +48,16 @@ def test_inactive_service_is_reported():
     assert not diagnose.healthy(checks)
     failed = [c.name for c in checks if c.required and not c.ok]
     assert "docker service active" in failed
+
+
+def test_a_failed_read_does_not_stop_the_other_checks():
+    healthy = names(diagnose.run_checks(healthy_machine(), resolve(), DOCKER))
+    runner = healthy_machine()
+    for path in ("/etc/wsl.conf", "/etc/docker/daemon.json"):
+        runner.on(f"cat {path}", Result(124, "", "timed out", timed_out=True))
+    checks = diagnose.run_checks(runner, resolve(), DOCKER)
+    assert names(checks) == healthy
+    assert not diagnose.healthy(checks)
 
 
 def test_missing_group_membership_explains_the_restart():

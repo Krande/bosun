@@ -48,6 +48,7 @@ import base64
 import contextlib
 import itertools
 import os
+import shlex
 import shutil
 import subprocess
 import sys
@@ -70,6 +71,10 @@ _tmp_counter = itertools.count()
 # The byte that gives UTF-16 away, spelled without an escape so this file
 # contains no literal NUL of its own.
 NUL = bytes([0])
+
+# What the existence probe in read_existing_file exits with when there is no such
+# file. Not a code that bash, cat, wsl.exe or a timeout reports for itself.
+MISSING_FILE = 66
 
 # wsl.exe writes its own messages — distro listings, and every error it raises
 
@@ -756,6 +761,35 @@ class Wsl:
         )
 
         return res.stdout if res.ok else ""
+
+    def read_existing_file(self, path: str, *, timeout: int = 30) -> str:
+        """Like :meth:`read_file`, but "" only ever means missing or empty.
+
+        For callers that write the file back: a timeout or a distro that does
+        not answer must not pass for an empty file, or the write discards the
+        real content. Raises BosunError unless the file was read, or the distro
+        confirmed that there is none.
+        """
+        res = self.runner.run(
+            [*self._base("root"), "--", "cat", path], timeout=timeout, read_only=True
+        )
+        if res.ok:
+            return res.stdout
+
+        # cat exits 1 for every failure and its message is localised, so ask
+        # separately. -L because -e is false for a dangling symlink.
+        quoted = shlex.quote(path)
+        probe = self.sh(
+            f"[ -e {quoted} ] || [ -L {quoted} ] || exit {MISSING_FILE}",
+            user="root",
+            timeout=timeout,
+            read_only=True,
+        )
+        if probe.returncode == MISSING_FILE and not probe.timed_out:
+            return ""
+        # Not stdout: that may hold part of the file.
+        detail = res.stderr.strip() or f"exit code {res.returncode}"
+        raise BosunError(f"could not read {path} in the distro, so it was left as is: {detail}")
 
     def shutdown(self, *, timeout: int = 30) -> Result:
 

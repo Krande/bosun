@@ -124,18 +124,38 @@ def test_up_reports_the_endpoint_and_context():
     assert "bosun" in joined
 
 
+def test_up_carries_on_when_the_client_config_is_unusable(tmp_path, monkeypatch):
+    monkeypatch.setattr("bosun.client.shutil.which", lambda name: f"/opt/bin/{name}")
+    config = tmp_path / ".docker" / "config.json"
+    config.parent.mkdir()
+    config.write_bytes(b"{ not json")
+    runner = healthy_machine().out("docker-cli-plugin-metadata", '{"SchemaVersion": "0.1.0"}')
+    out: list[str] = []
+
+    assert flows.up(runner, resolve(), log_to(out), prompt=False, home=tmp_path) == 0
+
+    assert "Done." in out
+    assert any("warning" in line and str(config) in line for line in out)
+    assert config.read_bytes() == b"{ not json"
+
+
 # ── down ───────────────────────────────────────────────────────────────────
+
+
+def exact():
+    """A config naming the distro healthy_machine() has, which down insists on."""
+    return resolve(overrides={"distro": {"name": "Ubuntu-24.04"}})
 
 
 def test_down_requires_confirmation():
     runner = healthy_machine()
-    assert flows.down(runner, resolve(), lambda _: None, lambda _: False) == 1
+    assert flows.down(runner, exact(), lambda _: None, lambda _: False) == 1
     assert not runner.ran("--unregister")
 
 
 def test_down_unregisters_when_confirmed():
     runner = healthy_machine()
-    assert flows.down(runner, resolve(), lambda _: None, lambda _: True) == 0
+    assert flows.down(runner, exact(), lambda _: None, lambda _: True) == 0
     assert runner.ran("--unregister Ubuntu-24.04")
 
 
@@ -145,28 +165,54 @@ def test_down_skips_the_prompt_with_assume_yes():
     def never(_):
         raise AssertionError("should not have prompted")
 
-    assert flows.down(runner, resolve(), lambda _: None, never, assume_yes=True) == 0
+    assert flows.down(runner, exact(), lambda _: None, never, assume_yes=True) == 0
 
 
 def test_down_removes_the_stale_context():
     """A context pointing at a deleted distro breaks every later client command."""
     runner = healthy_machine()
-    flows.down(runner, resolve(), lambda _: None, lambda _: True, assume_yes=True)
+    flows.down(runner, exact(), lambda _: None, lambda _: True, assume_yes=True)
     assert runner.ran("context rm")
 
 
 def test_down_on_a_clean_machine_is_a_noop():
     runner = FakeRunner().out("wsl.exe -l -q", "")
     out: list[str] = []
-    assert flows.down(runner, resolve(), log_to(out), lambda _: True) == 0
+    assert flows.down(runner, exact(), log_to(out), lambda _: True) == 0
     assert "nothing to do" in "\n".join(out)
+
+
+@pytest.mark.parametrize("assume_yes", [True, False])
+def test_down_leaves_a_merely_similar_distro_alone(assume_yes):
+    """Adopting a near match is fine for reuse, never for deletion."""
+    runner = healthy_machine("Ubuntu-22.04")
+    out: list[str] = []
+
+    def never(_):
+        raise AssertionError("should not have prompted")
+
+    assert flows.down(runner, exact(), log_to(out), never, assume_yes=assume_yes) != 0
+
+    assert not runner.ran("--unregister")
+    assert not runner.ran("--shutdown")
+    assert not runner.ran("context")
+    joined = "\n".join(out)
+    assert "'Ubuntu-24.04'" in joined
+    assert "--distro Ubuntu-22.04" in joined
+
+
+def test_down_picks_the_exact_name_among_similar_ones():
+    runner = healthy_machine().out("wsl.exe -l -q", "Ubuntu-22.04\nUbuntu-24.04\n")
+    assert flows.down(runner, exact(), lambda _: None, lambda _: True) == 0
+    assert runner.count("--unregister") == 1
+    assert runner.ran("--unregister Ubuntu-24.04")
 
 
 def test_down_reports_an_unregister_failure():
     runner = healthy_machine()
     runner.on("--unregister", Result(1, "", "access denied"))
     with pytest.raises(BosunError, match="access denied"):
-        flows.down(runner, resolve(), lambda _: None, lambda _: True, assume_yes=True)
+        flows.down(runner, exact(), lambda _: None, lambda _: True, assume_yes=True)
 
 
 # ── status ─────────────────────────────────────────────────────────────────

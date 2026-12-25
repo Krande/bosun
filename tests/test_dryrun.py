@@ -148,7 +148,10 @@ def test_shrink_changes_nothing_under_dry_run():
 
 def test_down_does_not_unregister_under_dry_run():
     inner = healthy_machine()
-    flows.down(dry(inner), resolve(), lambda _: None, lambda _: True, assume_yes=True)
+    runner = dry(inner)
+    cfg = resolve(overrides={"distro": {"name": "Ubuntu-24.04"}})
+    flows.down(runner, cfg, lambda _: None, lambda _: True, assume_yes=True)
+    assert any("--unregister" in cmd for cmd in runner.skipped)
     assert not inner.ran("--unregister")
 
 
