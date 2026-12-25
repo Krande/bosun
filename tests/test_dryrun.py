@@ -216,6 +216,26 @@ def test_reachability_is_measured_from_windows(monkeypatch):
     assert client.endpoint_reachable(resolve()) is False
 
 
+@pytest.mark.parametrize(
+    ("host", "dialled"), [("0.0.0.0", "127.0.0.1"), ("::", "127.0.0.1"), ("[::1]", "::1")]
+)
+def test_the_checks_dial_an_address_a_client_can_connect_to(monkeypatch, host, dialled):
+    from bosun import diagnose
+
+    seen = []
+
+    def refuse(address, **_kwargs):
+        seen.append(address)
+        raise OSError
+
+    monkeypatch.setattr("bosun.client.socket.create_connection", refuse)
+    runner = healthy_machine()
+    cfg = resolve(overrides={"engine": {"expose": "tls", "host": host}})
+    diagnose.run_checks(runner, cfg, DOCKER)
+    assert seen == [(dialled, 2376)]
+    assert runner.ran(f"/dev/tcp/{dialled}/2376")
+
+
 def test_unix_mode_has_nothing_to_reach(monkeypatch):
     from bosun import client
 

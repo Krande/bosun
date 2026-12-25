@@ -65,7 +65,7 @@ def endpoint_reachable(cfg: Config, timeout: float = 5.0) -> bool:
     if cfg.expose == "unix":
         return True
     try:
-        with socket.create_connection((cfg.engine["host"], cfg.port), timeout=timeout):
+        with socket.create_connection((cfg.connect_host, cfg.port), timeout=timeout):
             return True
     except OSError:
         return False

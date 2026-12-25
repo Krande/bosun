@@ -107,7 +107,7 @@ def run_checks(runner: Runner, cfg: Config, spec: EngineSpec) -> list[Check]:
         # Checked from inside the distro: WSL's loopback forwarding means a
         # listener bound there is what Windows actually reaches.
         listening = wsl.ok(
-            f"timeout 5 bash -c '</dev/tcp/{cfg.engine['host']}/{cfg.port}'",
+            f"timeout 5 bash -c '</dev/tcp/{cfg.connect_host}/{cfg.port}'",
             user="root",
             timeout=20,
         )

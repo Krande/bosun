@@ -195,7 +195,9 @@ of the bosun.toml it read — or, when there is none, the per-user file (see
 [Configuration](#configuration)) — and prints the path. Only those two keys are
 touched; every other setting and comment in the file is kept. So a later
 `bosun kube status` or `bosun up` still knows the provider without the flag.
-`--dry-run` shows where it would write and writes nothing.
+`--dry-run` shows where it would write and writes nothing. It does not create a
+file that `-c` or `$BOSUN_TOML` names: a missing one is an error, as for every
+other command.
 
 For Azure, setup installs the `az` CLI from Microsoft's apt repository and
 **kubelogin**, the credential plugin an Entra-ID-integrated cluster cannot be
@@ -284,17 +286,28 @@ bosun reads exactly one config file, the first of:
 4. the per-user file: `%APPDATA%\bosun\bosun.toml` on Windows,
    `$XDG_CONFIG_HOME/bosun/bosun.toml` (default `~/.config`) elsewhere.
 
+A file named by `-c` or `$BOSUN_TOML` has to exist. An unknown section or key, or
+a value of the wrong type, is an error naming the file and the key, not a
+silent fall back to the default. Boolean env vars take `1`/`true`/`yes`/`on` or
+`0`/`false`/`no`/`off`, in any case.
+
+`bosun up --port N` sets the port of the mode in force, wherever that mode was
+set: `port` for `tcp`, `tls_port` for `tls`. In `unix` mode it is an error.
+
 The per-user file is found from any directory, which is why choices bosun
 remembers for you (such as `kube setup --provider`) land there when no other
 file is in use.
 
 `bosun config` prints what a given setup actually resolves to — including which
 file it read, under `resolved.config_file` — which is the quickest way to find
-out why something isn't taking effect.
+out why something isn't taking effect. When the configuration has mistakes it
+lists all of them on stderr, prints what the rest resolves to, and exits with 2.
+(A file that cannot be read or parsed at all gives only that error.)
 
 Env vars: `BOSUN_TOML`, `BOSUN_DISTRO`, `BOSUN_USER`, `BOSUN_ENGINE`,
-`BOSUN_EXPOSE`, `BOSUN_HOST`, `BOSUN_PORT`, `BOSUN_TLS_PORT`, `BOSUN_CONTEXT`,
-`BOSUN_INSTALL_CLI`, `BOSUN_KEEPALIVE`, `BOSUN_KUBERNETES`,
+`BOSUN_EXPOSE`, `BOSUN_HOST`, `BOSUN_ALLOW_INSECURE_HOST`, `BOSUN_PORT`,
+`BOSUN_TLS_PORT`, `BOSUN_CONTEXT`, `BOSUN_INSTALL_CLI`, `BOSUN_KEEPALIVE`,
+`BOSUN_KUBERNETES`,
 `BOSUN_KUBE_PROVIDER`, `BOSUN_KUBE_CHANNEL`, `BOSUN_VHDX`.
 
 ## Exposure modes
@@ -311,8 +324,19 @@ the machine.
 
 `tcp` on loopback is the convenient default and is what a single-user dev
 machine usually wants. Use `tls` on a shared or untrusted host, or any time you
-move `host` off `127.0.0.1` — binding elsewhere without TLS publishes root on
-your machine to that network.
+move `host` off `127.0.0.1` — binding elsewhere without TLS publishes root in
+the distro to that network.
+
+So bosun refuses `tcp` when `[engine].host` is not loopback (`127.0.0.0/8`,
+`::1` or `localhost`; any other name counts as not loopback). To do it anyway,
+set `allow_insecure_host = true` in `[engine]`, or `BOSUN_ALLOW_INSECURE_HOST=1`;
+`bosun up` then logs a warning. `bosun config` still prints the settings with a
+refused host, and `bosun down` still works. `tls` and `unix` are never refused.
+
+With `host = "0.0.0.0"` or `"::"` the engine listens on every interface, and the
+client context and the status checks use `127.0.0.1`. For any other host in
+`tls` mode, add it to `san_ip` or `san_dns` in `[tls]` before the certificates
+are generated, or clients will reject the server's.
 
 In `tls` mode bosun acts as its own small CA: it generates the CA, a server
 certificate and a client certificate inside the distro, then exports only the

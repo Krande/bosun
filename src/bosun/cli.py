@@ -17,8 +17,12 @@ bosun.toml is the first of: -c PATH, $BOSUN_TOML, ./bosun.toml, then the
 per-user file (%APPDATA%\\bosun\\bosun.toml on Windows).
 
 Env vars: BOSUN_TOML, BOSUN_DISTRO, BOSUN_USER, BOSUN_ENGINE, BOSUN_EXPOSE,
-BOSUN_HOST, BOSUN_PORT, BOSUN_TLS_PORT, BOSUN_CONTEXT, BOSUN_INSTALL_CLI, BOSUN_KEEPALIVE,
-BOSUN_KUBERNETES, BOSUN_KUBE_PROVIDER, BOSUN_KUBE_CHANNEL, BOSUN_VHDX.
+BOSUN_HOST, BOSUN_ALLOW_INSECURE_HOST, BOSUN_PORT, BOSUN_TLS_PORT, BOSUN_CONTEXT,
+BOSUN_INSTALL_CLI, BOSUN_KEEPALIVE, BOSUN_KUBERNETES, BOSUN_KUBE_PROVIDER,
+BOSUN_KUBE_CHANNEL, BOSUN_VHDX.
+
+expose = "tcp" has no authentication, so with it an [engine].host other than
+loopback is refused unless [engine].allow_insecure_host is true.
 """
 
 from __future__ import annotations
@@ -27,8 +31,16 @@ import argparse
 import json
 import sys
 
-from . import __version__, flows
-from .config import ConfigError, config_file, persist, resolve, user_config_file
+from . import __version__, flows, keepalive
+from .config import (
+    DEFAULTS,
+    Config,
+    ConfigError,
+    config_file,
+    persist,
+    resolve,
+    user_config_file,
+)
 from .engines import ENGINES, UnsupportedEngine
 from .exec import BosunError, DryRunRunner, SubprocessRunner
 from .providers import PROVIDERS, UnsupportedProvider
@@ -58,7 +70,11 @@ def _confirm(question: str) -> bool:
 
 
 def _overrides(args: argparse.Namespace) -> dict:
-    """Turn the CLI flags into the top layer of the config stack."""
+    """Turn the CLI flags into the top layer of the config stack.
+
+    Except ``--port``, which :func:`resolve` takes by itself: the key it sets
+    depends on the exposure mode, which may come from a lower layer.
+    """
     out: dict = {"distro": {}, "engine": {}, "client": {}, "kubernetes": {}}
     if getattr(args, "distro", None):
         out["distro"]["name"] = args.distro
@@ -68,9 +84,6 @@ def _overrides(args: argparse.Namespace) -> dict:
         out["engine"]["name"] = args.engine
     if getattr(args, "expose", None):
         out["engine"]["expose"] = args.expose
-    if getattr(args, "port", None):
-        key = "tls_port" if getattr(args, "expose", None) == "tls" else "port"
-        out["engine"][key] = args.port
     if getattr(args, "context", None):
         out["client"]["context"] = args.context
     if getattr(args, "provider", None):
@@ -121,7 +134,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_up.add_argument(
         "--expose", choices=("tcp", "tls", "unix"), help="how Windows reaches the engine"
     )
-    p_up.add_argument("--port", type=int, help="port for the engine's TCP endpoint")
+    p_up.add_argument("--port", type=int, help="port for the engine's endpoint, in tcp or tls mode")
     p_up.add_argument("--context", help="name of the client context to create")
     p_up.add_argument(
         "--no-prompt",
@@ -177,11 +190,28 @@ def build_parser() -> argparse.ArgumentParser:
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
 
+    # `config` is how a mistake gets found, so it shows all of them, and what
+    # the rest resolves to. Every other command stops at the first.
+    problems: list[str] | None = [] if args.command == "config" else None
+
     try:
-        cfg = resolve(args.config, _overrides(args))
+        cfg = resolve(
+            args.config,
+            _overrides(args),
+            port=getattr(args, "port", None),
+            problems=problems,
+            # Removing a distro exposes nothing, so `down` works regardless.
+            check_exposure=args.command != "down",
+        )
     except (ConfigError, UnsupportedEngine, UnsupportedProvider) as exc:
-        print(f"bosun: {exc}", file=sys.stderr)
-        return 2
+        if not (args.command == "keepalive" and args.supervise and args.distro):
+            print(f"bosun: {exc}", file=sys.stderr)
+            return 2
+        # The logon item has no console, so exiting here would let the distro
+        # idle out with nothing to say why. With --distro it needs no setting
+        # from the file: say it in the log and keep supervising.
+        keepalive.KeepAlive(SubprocessRunner(), _log).note(f"configuration ignored: {exc}")
+        cfg = Config(**DEFAULTS)
 
     runner = SubprocessRunner(verbose=args.verbose)
     if args.dry_run:
@@ -190,6 +220,11 @@ def main(argv: list[str] | None = None) -> int:
 
     try:
         if args.command == "up":
+            if cfg.insecure_host:
+                _log(
+                    f"warning: {cfg.listen_url} gives root in the distro to anyone who can "
+                    "reach it, without authentication (allow_insecure_host = true)"
+                )
             return flows.up(runner, cfg, _log, prompt=not args.no_prompt)
         if args.command == "status":
             return flows.status(runner, cfg, _log)
@@ -229,7 +264,9 @@ def main(argv: list[str] | None = None) -> int:
                     sort_keys=True,
                 )
             )
-            return 0
+            for problem in problems or ():
+                print(f"bosun: {problem}", file=sys.stderr)
+            return 2 if problems else 0
     except (BosunError, ConfigError, UnsupportedEngine, UnsupportedProvider) as exc:
         print(f"\nbosun: {exc}", file=sys.stderr)
         return 1

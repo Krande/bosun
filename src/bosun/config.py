@@ -15,6 +15,8 @@ all settings, not constants, precisely so the defaults can be shipped publicly.
 
 from __future__ import annotations
 
+import difflib
+import ipaddress
 import json
 import os
 import re
@@ -55,6 +57,9 @@ DEFAULTS: dict[str, Any] = {
         # "unix" — unix socket only; nothing exposed to Windows
         "expose": "tcp",
         "host": "127.0.0.1",
+        # "tcp" has no authentication, so a host other than loopback is refused
+        # in that mode unless this is set.
+        "allow_insecure_host": False,
         "port": 2375,
         "tls_port": 2376,
     },
@@ -129,6 +134,7 @@ ENV_OVERRIDES: dict[str, tuple[str, str, str]] = {
     "BOSUN_ENGINE": ("engine", "name", "str"),
     "BOSUN_EXPOSE": ("engine", "expose", "str"),
     "BOSUN_HOST": ("engine", "host", "str"),
+    "BOSUN_ALLOW_INSECURE_HOST": ("engine", "allow_insecure_host", "bool"),
     "BOSUN_PORT": ("engine", "port", "int"),
     "BOSUN_TLS_PORT": ("engine", "tls_port", "int"),
     "BOSUN_CONTEXT": ("client", "context", "str"),
@@ -141,10 +147,26 @@ ENV_OVERRIDES: dict[str, tuple[str, str, str]] = {
 }
 
 TRUTHY = ("1", "true", "yes", "on")
+FALSY = ("0", "false", "no", "off")
+
+# What a value in bosun.toml must be, by the type of its default.
+TYPE_NAMES = {
+    bool: "true or false",
+    int: "an integer",
+    str: "a string",
+    list: "a list of strings",
+}
 
 
 class ConfigError(ValueError):
     """bosun.toml (or an env override) asks for something bosun cannot do."""
+
+
+def _problem(message: str, problems: list[str] | None) -> None:
+    """Raise ``message``, or collect it when the caller wants every problem."""
+    if problems is None:
+        raise ConfigError(message)
+    problems.append(message)
 
 
 def deep_merge(base: dict, over: dict) -> dict:
@@ -192,15 +214,75 @@ def load_toml(path: str | None = None) -> dict:
     """Load bosun.toml from :func:`config_file`.
 
     Returns ``{}`` when no file is found — the built-in defaults are a complete,
-    working configuration on their own.
+    working configuration on their own. A file named by ``path`` or
+    ``$BOSUN_TOML`` was asked for, so its absence is an error.
     """
-    p = config_file(path)
-    if p is None or not p.is_file():
-        if path:  # explicitly asked for, so its absence is an error
-            raise ConfigError(f"config file not found: {p}")
-        return {}
-    with p.open("rb") as fh:
-        return tomllib.load(fh)
+    try:
+        p = config_file(path)
+        if p is None:
+            return {}
+        with p.open("rb") as fh:
+            return tomllib.load(fh)
+    except FileNotFoundError as exc:
+        named_by = "" if path else f" (named by ${CONFIG_ENV})"
+        raise ConfigError(f"config file not found: {p}{named_by}") from exc
+    except OSError as exc:
+        raise ConfigError(f"cannot read {exc.filename}: {exc.strerror or exc}") from exc
+    except UnicodeDecodeError as exc:
+        raise ConfigError(f"{p} is not UTF-8 text: {exc.reason} at byte {exc.start}") from exc
+    except tomllib.TOMLDecodeError as exc:
+        raise ConfigError(f"{p} is not valid TOML: {exc}") from exc
+
+
+def _suggest(name: str, known: dict[str, Any]) -> str:
+    """A "did you mean" for an unknown name: a close match, else its real section."""
+    close = difflib.get_close_matches(name.lower(), known, n=1)
+    if close:
+        return f" - did you mean {close[0]!r}?"
+    homes = [f"[{section}].{name}" for section, keys in DEFAULTS.items() if name in keys]
+    return f" - did you mean {' or '.join(homes)}?" if homes else ""
+
+
+def _has_type_of(value: Any, default: Any) -> bool:
+    # Exact types: bool is a subclass of int, so isinstance would let
+    # `port = true` through as port 1.
+    if type(value) is not type(default):
+        return False
+    return not isinstance(value, list) or all(isinstance(item, str) for item in value)
+
+
+def check_toml(data: dict, source: Path | None, problems: list[str] | None = None) -> dict:
+    """The settings in a parsed bosun.toml, refusing any that bosun would ignore.
+
+    :data:`DEFAULTS` names every section and key there is, and its values give
+    the types. Skipping an unknown key would leave the default in force without
+    a word, and for ``[engine].expose`` that is an unauthenticated endpoint.
+    With ``problems``, each is collected there and left out of the result.
+    """
+    out: dict[str, Any] = {}
+    for section, values in data.items():
+        if section not in DEFAULTS:
+            kind = "section" if isinstance(values, dict) else "top-level key"
+            _problem(f"{source}: unknown {kind} {section!r}{_suggest(section, DEFAULTS)}", problems)
+            continue
+        if not isinstance(values, dict):
+            _problem(f"{source}: [{section}] must be a table - got {values!r}", problems)
+            continue
+        known = DEFAULTS[section]
+        out[section] = {}
+        for key, value in values.items():
+            if key not in known:
+                _problem(
+                    f"{source}: unknown key {key!r} in [{section}]{_suggest(key, known)}", problems
+                )
+            elif not _has_type_of(value, known[key]):
+                expected = TYPE_NAMES[type(known[key])]
+                _problem(
+                    f"{source}: [{section}].{key} must be {expected} - got {value!r}", problems
+                )
+            else:
+                out[section][key] = value
+    return out
 
 
 def _toml_value(value: Any) -> str:
@@ -288,18 +370,25 @@ def persist(path: Path, section: str, values: dict[str, Any]) -> bool:
     return True
 
 
-def _cast(raw: str, kind: str) -> Any:
+def _cast(var: str, raw: str, kind: str) -> Any:
     if kind == "int":
         try:
             return int(raw)
         except ValueError as exc:
-            raise ConfigError(f"expected an integer, got {raw!r}") from exc
+            raise ConfigError(f"{var} must be an integer - got {raw!r}") from exc
     if kind == "bool":
-        return raw.strip().lower() in TRUTHY
+        word = raw.strip().lower()
+        if word not in TRUTHY + FALSY:
+            raise ConfigError(
+                f"{var} must be one of {'/'.join(TRUTHY)} or {'/'.join(FALSY)} - got {raw!r}"
+            )
+        return word in TRUTHY
     return raw
 
 
-def apply_env(data: dict, env: dict[str, str] | None = None) -> dict:
+def apply_env(
+    data: dict, env: dict[str, str] | None = None, problems: list[str] | None = None
+) -> dict:
     """Overlay the ``BOSUN_*`` env vars onto ``data``."""
     env = os.environ if env is None else env
     out = dict(data)
@@ -307,8 +396,44 @@ def apply_env(data: dict, env: dict[str, str] | None = None) -> dict:
         raw = env.get(var)
         if raw is None or raw == "":
             continue
-        out = deep_merge(out, {section: {key: _cast(raw, kind)}})
+        try:
+            value = _cast(var, raw, kind)
+        except ConfigError as exc:
+            _problem(str(exc), problems)
+            continue
+        out = deep_merge(out, {section: {key: value}})
     return out
+
+
+def _bare_host(host: str) -> str:
+    """``host`` without surrounding blanks, or the brackets of an IPv6 literal."""
+    host = host.strip()
+    return host[1:-1] if host.startswith("[") and host.endswith("]") else host
+
+
+def _ip(host: str) -> ipaddress.IPv4Address | ipaddress.IPv6Address | None:
+    try:
+        return ipaddress.ip_address(_bare_host(host))
+    except ValueError:
+        return None
+
+
+def is_loopback(host: str) -> bool:
+    """True for 127.0.0.0/8, ::1 and "localhost".
+
+    Any other name counts as not loopback: what it resolves to can differ
+    between Windows and the distro, and change later.
+    """
+    if _bare_host(host).lower() == "localhost":
+        return True
+    ip = _ip(host)
+    if isinstance(ip, ipaddress.IPv4Address):
+        return ip in ipaddress.IPv4Network("127.0.0.0/8")
+    return ip == ipaddress.IPv6Address("::1")
+
+
+def _tcp_url(host: str, port: int) -> str:
+    return f"tcp://[{host}]:{port}" if ":" in host else f"tcp://{host}:{port}"
 
 
 @dataclass(frozen=True)
@@ -358,7 +483,31 @@ class Config:
         """The tcp:// URL Windows talks to. Empty in unix-only mode."""
         if self.expose == "unix":
             return ""
-        return f"tcp://{self.engine['host']}:{self.port}"
+        return _tcp_url(self.connect_host, self.port)
+
+    @property
+    def listen_url(self) -> str:
+        """The tcp:// URL the engine binds: the configured host as it is."""
+        return _tcp_url(_bare_host(self.engine["host"]), self.port)
+
+    @property
+    def connect_host(self) -> str:
+        """The host a client connects to.
+
+        The configured one, except for a wildcard bind (0.0.0.0 or ::), which
+        is not an address to connect to. That is reached on 127.0.0.1, also
+        for ::, because the engine's listener on :: takes IPv4 as well and the
+        default server certificate names 127.0.0.1 but not ::1.
+        """
+        ip = _ip(self.engine["host"])
+        if ip is not None and ip.is_unspecified:
+            return "127.0.0.1"
+        return _bare_host(self.engine["host"])
+
+    @property
+    def insecure_host(self) -> bool:
+        """True when the unauthenticated API is bound to more than loopback."""
+        return self.expose == "tcp" and not is_loopback(self.engine["host"])
 
     @property
     def context(self) -> str:
@@ -390,42 +539,87 @@ class Config:
         return "".join(parts)
 
 
-def validate(data: dict) -> None:
-    """Reject impossible combinations before any side effect happens."""
+def validate(data: dict, problems: list[str] | None = None, *, check_exposure: bool = True) -> None:
+    """Reject impossible combinations before any side effect happens.
+
+    Raises on the first, or collects them all in ``problems`` when given.
+    ``check_exposure=False`` accepts a host that publishes the engine API
+    without authentication, for a command that does not expose anything.
+    """
     expose = data["engine"]["expose"]
     if expose not in EXPOSE_MODES:
-        raise ConfigError(
-            f"[engine].expose must be one of {', '.join(EXPOSE_MODES)} - got {expose!r}"
+        _problem(
+            f"[engine].expose must be one of {', '.join(EXPOSE_MODES)} - got {expose!r}", problems
         )
     for key in ("port", "tls_port"):
         port = data["engine"][key]
-        if not isinstance(port, int) or not (1 <= port <= 65535):
-            raise ConfigError(f"[engine].{key} must be a port number 1-65535 - got {port!r}")
+        if type(port) is not int or not (1 <= port <= 65535):
+            _problem(f"[engine].{key} must be a port number 1-65535 - got {port!r}", problems)
+    host = data["engine"]["host"]
+    if expose != "unix" and not _bare_host(host):
+        _problem("[engine].host must not be empty", problems)
+    elif (
+        check_exposure
+        and expose == "tcp"
+        and not is_loopback(host)
+        and not data["engine"]["allow_insecure_host"]
+    ):
+        _problem(
+            f'[engine].host = {host!r} with expose = "tcp" publishes the engine API, which is '
+            "equal to root in the distro, to the network without authentication - "
+            'use expose = "tls", or set [engine].allow_insecure_host = true to accept that',
+            problems,
+        )
     if not str(data["distro"].get("name") or "").strip():
-        raise ConfigError("[distro].name must not be empty")
+        _problem("[distro].name must not be empty", problems)
     if not str(data["client"].get("context") or "").strip():
-        raise ConfigError("[client].context must not be empty")
+        _problem("[client].context must not be empty", problems)
 
     # Checked here so a typo fails before anything is installed, rather than
     # after three apt repositories have been added.
     provider = str(data["kubernetes"].get("provider") or "").strip()
     if provider:
+        from .providers import UnsupportedProvider
         from .providers import get as get_provider
 
-        get_provider(provider)
+        try:
+            get_provider(provider)
+        except UnsupportedProvider as exc:
+            if problems is None:
+                raise
+            problems.append(str(exc))
 
 
 def resolve(
     path: str | None = None,
     overrides: dict | None = None,
     env: dict[str, str] | None = None,
+    *,
+    port: int | None = None,
+    problems: list[str] | None = None,
+    check_exposure: bool = True,
 ) -> Config:
-    """Build the effective :class:`Config` from all three layers."""
-    data = deep_merge(DEFAULTS, load_toml(path))
-    data = apply_env(data, env)
+    """Build the effective :class:`Config` from all three layers.
+
+    ``port`` is the ``--port`` flag. It is not part of ``overrides`` because
+    which key it sets depends on the exposure mode, and that is only known once
+    every layer has been applied.
+
+    The first mistake is raised, unless ``problems`` is given: then each is
+    appended there, and a setting that cannot be used at all keeps the value
+    of the layer below. That is for showing a broken configuration, not for
+    acting on one. ``check_exposure`` is passed to :func:`validate`.
+    """
+    data = deep_merge(DEFAULTS, check_toml(load_toml(path), config_file(path), problems))
+    data = apply_env(data, env, problems)
     if overrides:
         data = deep_merge(data, {k: v for k, v in overrides.items() if v})
-    validate(data)
+    if port is not None:
+        expose = data["engine"]["expose"]
+        if expose == "unix":
+            raise ConfigError('--port does not apply to expose = "unix", which has no TCP endpoint')
+        data = deep_merge(data, {"engine": {"tls_port" if expose == "tls" else "port": port}})
+    validate(data, problems, check_exposure=check_exposure)
     return Config(
         distro=data["distro"],
         engine=data["engine"],
