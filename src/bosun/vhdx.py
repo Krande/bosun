@@ -84,20 +84,40 @@ def size_gb(path: pathlib.Path) -> float:
         return 0.0
 
 
-def reclaim_inside(wsl: Wsl, spec: EngineSpec, log: Callable[[str], None]) -> None:
+def reclaim_inside(
+    wsl: Wsl, spec: EngineSpec, log: Callable[[str], None], *, prune_all: bool = False
+) -> None:
     """Free space inside the distro before the image is compacted.
 
     Compacting only recovers blocks the filesystem has released, so this has to
     happen first or the shrink reclaims almost nothing. ``fstrim`` is the step
     that actually matters: it tells the virtual disk which blocks are now unused.
+
+    By default only dangling images and dangling build cache are pruned, which
+    nothing refers to by name. ``prune_all`` also deletes things somebody may
+    want back: stopped containers, and tagged images no container uses.
     """
     log("cleaning package caches")
     for script in ("apt-get clean", "apt-get -y autoremove"):
         wsl.sh(script, user="root", timeout=600)
 
     if wsl.ok(f"command -v {spec.name}", user="root", timeout=15):
-        log(f"pruning unused {spec.name} data")
-        wsl.sh(f"{spec.name} system prune -af", user="root", timeout=900)
+        if prune_all:
+            log(
+                f"pruning all unused {spec.name} data: stopped containers, unused networks, "
+                "all images no container uses, build cache"
+            )
+            prunes = ["system prune -af"]
+        else:
+            log(
+                f"pruning dangling {spec.name} images and build cache "
+                "(--prune-all also removes stopped containers and all images no container uses)"
+            )
+            prunes = ["image prune -f", "builder prune -f"]
+        for prune in prunes:
+            res = wsl.sh(f"{spec.name} {prune}", user="root", timeout=900)
+            if not res.ok:
+                log(f"warning: '{spec.name} {prune}' failed: {res.combined or res.returncode}")
 
     log("trimming the filesystem")
     wsl.sh("fstrim -av", user="root", timeout=600)

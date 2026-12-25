@@ -229,6 +229,54 @@ def test_shrink_reports_a_diskpart_failure_that_exited_zero():
         flows.shrink(runner, resolve(overrides={"vhdx": {"path": __file__}}), lambda _: None)
 
 
+def prunes(runner):
+    return [shown for shown in runner.displays if "prune" in shown]
+
+
+FULL_PRUNE = ["docker system prune -af"]
+SAFE_PRUNE = ["docker image prune -f", "docker builder prune -f"]
+
+
+@pytest.mark.parametrize("clean_only", [False, True])
+@pytest.mark.parametrize(("prune_all", "expected"), [(False, SAFE_PRUNE), (True, FULL_PRUNE)])
+def test_shrink_prunes_everything_only_when_asked(clean_only, prune_all, expected):
+    """The full prune deletes stopped containers and tagged images."""
+    runner = healthy_machine()
+    runner.out("diskpart", "DiskPart successfully compacted the virtual disk file")
+    logs: list[str] = []
+    cfg = resolve(overrides={"vhdx": {"path": __file__}})
+
+    assert flows.shrink(runner, cfg, logs.append, clean_only=clean_only, prune_all=prune_all) == 0
+
+    assert prunes(runner) == expected
+    assert runner.ran("diskpart") is not clean_only
+    logged = next(line for line in logs if "pruning" in line)
+    assert ("--prune-all" in logged) is not prune_all
+    assert ("dangling" in logged) is not prune_all
+
+
+def test_shrink_prunes_only_what_is_safe_by_default():
+    runner = healthy_machine()
+    flows.shrink(runner, resolve(), lambda _: None, clean_only=True)
+    assert prunes(runner) == SAFE_PRUNE
+
+
+@pytest.mark.parametrize(("prune_all", "expected"), [(False, SAFE_PRUNE), (True, FULL_PRUNE)])
+def test_a_failed_prune_warns_and_the_shrink_goes_on(prune_all, expected):
+    runner = healthy_machine().fail(" prune ", "cannot reach the daemon")
+    runner.out("diskpart", "DiskPart successfully compacted the virtual disk file")
+    logs: list[str] = []
+    cfg = resolve(overrides={"vhdx": {"path": __file__}})
+
+    assert flows.shrink(runner, cfg, logs.append, prune_all=prune_all) == 0
+
+    warnings = [line for line in logs if line.startswith("warning:")]
+    assert [w for w, cmd in zip(warnings, expected, strict=True) if cmd in w] == warnings
+    assert all("cannot reach the daemon" in w for w in warnings)
+    assert runner.ran("fstrim")
+    assert runner.ran("diskpart")
+
+
 def test_shrink_without_a_distro_fails_clearly():
     runner = FakeRunner().out("wsl.exe -l -q", "")
     with pytest.raises(BosunError, match="registered"):

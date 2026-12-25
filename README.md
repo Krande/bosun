@@ -170,12 +170,23 @@ A WSL virtual disk grows to fit what you put in it and never shrinks back.
 Delete a hundred gigabytes of image layers and the filesystem inside reports the
 space as free while `ext4.vhdx` stays exactly as large as it ever got.
 
-`bosun shrink` frees space inside the distro first (`apt-get clean`, an image
-prune, then `fstrim`) and only then compacts the image. Order matters:
-compaction reclaims only blocks the filesystem has already released.
+`bosun shrink` frees space inside the distro first, runs `fstrim`, and only then
+compacts the disk image. Order matters: compaction reclaims only blocks the
+filesystem has already released. What it removes inside the distro:
+
+| | Removed |
+| --- | --- |
+| always | the apt package cache and packages apt no longer needs (`apt-get clean`, `apt-get autoremove`) |
+| by default | dangling images (untagged, used by no container) and dangling build cache (`docker image prune -f`, `docker builder prune -f`) |
+| with `--prune-all` | **all stopped containers**, **all images no container uses** (tagged ones too), unused networks and all unused build cache (`docker system prune -af`) |
+
+Without `--prune-all` it never removes a container, a network or a tagged image.
+Volumes are kept either way. A prune that fails is reported as a warning and the
+shrink goes on.
 
 Compaction needs an **elevated prompt** — `diskpart` can't attach the disk
-otherwise. `--clean-only` does just the in-distro half and needs no elevation.
+otherwise. `--clean-only` does just the in-distro half, with or without
+`--prune-all`, and needs no elevation.
 
 ### `bosun kube`
 

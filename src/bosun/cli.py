@@ -137,10 +137,24 @@ def build_parser() -> argparse.ArgumentParser:
     p_down.add_argument("--context", help="client context to remove alongside the distro")
     p_down.add_argument("-y", "--yes", action="store_true", help="skip the confirmation")
 
-    p_shrink = sub.add_parser("shrink", parents=[common], help="reclaim disk space")
+    p_shrink = sub.add_parser(
+        "shrink",
+        parents=[common],
+        help="reclaim disk space",
+        description="Reclaim disk space from the distro's virtual disk. Removes the apt package "
+        "cache, packages apt no longer needs, dangling (untagged, unused) images and dangling "
+        "build cache, then compacts the disk. Containers, networks, volumes and tagged images "
+        "are kept unless --prune-all is given; volumes are kept even then.",
+    )
     p_shrink.add_argument("--vhdx", help="path to ext4.vhdx (default: discover it)")
     p_shrink.add_argument(
         "--clean-only", action="store_true", help="clean inside the distro; skip the compaction"
+    )
+    p_shrink.add_argument(
+        "--prune-all",
+        action="store_true",
+        help="also remove stopped containers and all images no container uses, tagged ones "
+        "included, plus unused networks and all unused build cache",
     )
 
     p_keep = sub.add_parser(
@@ -196,7 +210,14 @@ def main(argv: list[str] | None = None) -> int:
         if args.command == "down":
             return flows.down(runner, cfg, _log, _confirm, assume_yes=args.yes)
         if args.command == "shrink":
-            return flows.shrink(runner, cfg, _log, clean_only=args.clean_only, vhdx_path=args.vhdx)
+            return flows.shrink(
+                runner,
+                cfg,
+                _log,
+                clean_only=args.clean_only,
+                prune_all=args.prune_all,
+                vhdx_path=args.vhdx,
+            )
         if args.command == "keepalive":
             action = "supervise" if args.supervise else args.action
             return flows.keepalive(runner, cfg, _log, action, distro_name=args.distro)
