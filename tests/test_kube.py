@@ -276,7 +276,7 @@ def test_up_finishes_when_an_installed_kubectl_cannot_be_switched(
     monkeypatch.setattr("bosun.client.have", lambda _n: True)
     enabled: list[str] = []
     monkeypatch.setattr(
-        "bosun.keepalive.KeepAlive.enable", lambda _self, _wsl, name: enabled.append(name)
+        "bosun.keepalive.KeepAlive.enable", lambda _self, _wsl, name, **_: enabled.append(name)
     )
     rule, result, reason = SWITCH_FAILURES[failure]
     runner = cluster_machine("v1.34.0", "v1.30.5", source="v1.34").on(rule, result)
@@ -535,7 +535,7 @@ def add_source(tmp_path, monkeypatch, which, **stubs):
             packages=("x",),
         )
         provider = providers.Provider(name="x", title="X", cli="x", apt_source=source)
-        ProviderTools(wsl, cfg(), provider, lambda _: None).add_repository(lambda *a: None)
+        ProviderTools(wsl, cfg(), provider, lambda _: None).add_repository(lambda *_a, **_k: None)
 
     return run, keyring, listing
 
