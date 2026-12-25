@@ -72,9 +72,9 @@ _tmp_counter = itertools.count()
 # contains no literal NUL of its own.
 NUL = bytes([0])
 
-# What the existence probe in read_existing_file exits with when there is no such
-# file. Not a code that bash, cat, wsl.exe or a timeout reports for itself.
-MISSING_FILE = 66
+# What a script given to Wsl.present exits with to say "no, it is not there". Not
+# a code that bash, the commands used, wsl.exe or a timeout reports for itself.
+ABSENT = 66
 
 # wsl.exe writes its own messages — distro listings, and every error it raises
 
@@ -169,6 +169,12 @@ class Result:
         """
 
         return f"{self.stdout}\n{self.stderr}".strip()
+
+    @property
+    def reason(self) -> str:
+        """Why it failed: what was printed, or the exit code when nothing was."""
+
+        return self.combined or f"exit code {self.returncode}"
 
 
 class Runner(Protocol):
@@ -292,8 +298,11 @@ class SubprocessRunner:
                 creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
             )
 
-        except FileNotFoundError as exc:
-            return Result(127, "", str(exc))
+        except OSError as exc:
+            # Not only a missing command: a file that is not executable raises
+            # PermissionError, and Windows has more of its own. 127 and 126 are
+            # what a shell reports for the two.
+            return Result(127 if isinstance(exc, FileNotFoundError) else 126, "", str(exc))
 
         try:
             out, err = proc.communicate(payload, timeout=timeout)
@@ -310,7 +319,7 @@ class SubprocessRunner:
             return Result(
                 124,
                 decode_output(out),
-                f"timed out after {timeout}s: {' '.join(cmd)}",
+                f"timed out after {timeout}s: {display or ' '.join(cmd)}",
                 timed_out=True,
             )
 
@@ -661,6 +670,21 @@ class Wsl:
 
         return self.sh(script, user=user, timeout=timeout, read_only=read_only).ok
 
+    def present(self, script: str, what: str, *, timeout: int = 30) -> bool:
+        """Whether something is there, for a caller that acts on "no".
+
+        :meth:`ok` is also False when wsl.exe failed or timed out, which says
+        nothing about the distro. Here the script says "no" itself, by exiting
+        with :data:`ABSENT`, and zero is "yes". Anything else is no answer and
+        raises BosunError; ``what`` completes "could not find out whether".
+        """
+        res = self.sh(script, user="root", timeout=timeout, read_only=True)
+        if res.ok:
+            return True
+        if res.returncode == ABSENT and not res.timed_out:
+            return False
+        raise BosunError(f"could not find out whether {what}: {res.reason}")
+
     def write_file(
         self,
         path: str,
@@ -779,13 +803,8 @@ class Wsl:
         # cat exits 1 for every failure and its message is localised, so ask
         # separately. -L because -e is false for a dangling symlink.
         quoted = shlex.quote(path)
-        probe = self.sh(
-            f"[ -e {quoted} ] || [ -L {quoted} ] || exit {MISSING_FILE}",
-            user="root",
-            timeout=timeout,
-            read_only=True,
-        )
-        if probe.returncode == MISSING_FILE and not probe.timed_out:
+        probe = f"[ -e {quoted} ] || [ -L {quoted} ] || exit {ABSENT}"
+        if not self.present(probe, f"{path} exists", timeout=timeout):
             return ""
         # Not stdout: that may hold part of the file.
         detail = res.stderr.strip() or f"exit code {res.returncode}"

@@ -15,11 +15,11 @@ from __future__ import annotations
 import sys
 from dataclasses import dataclass
 
-from . import client, provision
+from . import client, provision, wslconf
 from . import distro as distro_mod
 from .config import Config
 from .engines import EngineSpec
-from .exec import Runner, Wsl, have
+from .exec import BosunError, Runner, Wsl, have
 
 
 @dataclass(frozen=True)
@@ -36,9 +36,13 @@ def run_checks(runner: Runner, cfg: Config, spec: EngineSpec) -> list[Check]:
     """Run every check and return the results in dependency order."""
     checks: list[Check] = []
 
-    name = distro_mod.find(runner, cfg)
+    try:
+        name = distro_mod.find(runner, cfg)
+        registered = [] if name else distro_mod.list_distros(runner)
+    except BosunError as exc:
+        # One line, because it goes in a table.
+        return [Check("distro registered", False, " ".join(str(exc).split()))]
     if name is None:
-        registered = distro_mod.list_distros(runner)
         detail = f"registered: {', '.join(registered)}" if registered else "no distros registered"
         return [Check("distro registered", False, detail)]
     checks.append(Check("distro registered", True, name))
@@ -142,7 +146,9 @@ def run_checks(runner: Runner, cfg: Config, spec: EngineSpec) -> list[Check]:
         checks.append(Check("Windows client reaches the engine", reachable, required=False))
 
     # Surfaced last because it explains a failure above rather than being one.
-    if conf and not distro_mod.systemd_active(wsl):
+    # WSL reads "1" and "true", in any case, as true.
+    wants_systemd = (wslconf.get(conf, "boot", "systemd") or "").lower() in ("1", "true")
+    if wants_systemd and not systemd:
         checks.append(
             Check(
                 "wsl.conf changes applied",

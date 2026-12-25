@@ -12,12 +12,14 @@ retry behaviour rather than any particular way of detecting contention.
 
 from __future__ import annotations
 
+import dataclasses
+
 import pytest
 
 from bosun import provision
 from bosun.config import resolve
-from bosun.exec import BosunError, Result, Wsl
-from fakes import FakeRunner
+from bosun.exec import ABSENT, BosunError, Result, Wsl
+from fakes import FakeRunner, LocalBash, healthy_machine, needs_bash
 
 LOCKED = Result(
     100,
@@ -284,3 +286,139 @@ def test_a_failed_backup_stops_the_write():
     with pytest.raises(BosunError, match="No space left"):
         configure(runner)
     assert not runner.ran("write ")
+
+
+# ── is the engine there: yes, no, or no answer ─────────────────────────────
+
+# No engine has this name, so nothing installed here can answer for the stubs.
+ENGINE = dataclasses.replace(DOCKER, name="stubengine", service="stubengine")
+UNITS = "UNIT FILE STATE PRESET\nssh.service enabled enabled\n{}\n3 unit files listed."
+
+
+@pytest.fixture
+def shell(tmp_path):
+    return LocalBash(tmp_path)
+
+
+@needs_bash
+def test_engine_probe_in_a_real_shell(shell):
+    wsl = Wsl(shell, "Ubuntu-24.04")
+    assert provision.engine_present(wsl, ENGINE) is False
+    shell.stub("stubengine", "exit 1")
+    assert provision.engine_present(wsl, ENGINE) is True
+    assert all(shell.read_flags)
+
+
+@needs_bash
+def test_an_engine_on_the_windows_path_is_not_in_the_distro(shell):
+    profile = shell.bin.parent / ".bash_profile"
+    profile.write_text("command() { echo '/mnt/c/Program Files/tool/stubengine'; }\n")
+    assert provision.engine_present(Wsl(shell, "Ubuntu-24.04"), ENGINE) is False
+
+
+@needs_bash
+@pytest.mark.parametrize(
+    "row,expected",
+    [
+        ("stubengine.service enabled enabled", True),
+        ("stubengine.service", True),
+        ("stubengine.socket enabled enabled", False),
+        ("my-stubengine.service enabled enabled", False),
+        ("stubengineXservice enabled enabled", False),
+    ],
+)
+def test_unit_probe_in_a_real_shell(shell, row, expected):
+    shell.stub("systemctl", f"cat <<'END'\n{UNITS.format(row)}\nEND")
+    assert provision.service_unit_present(Wsl(shell, "Ubuntu-24.04"), ENGINE) is expected
+    assert all(shell.read_flags)
+
+
+@needs_bash
+@pytest.mark.parametrize(
+    "script,said",
+    [
+        ("echo 'Failed to connect to bus' >&2; exit 1", "Failed to connect to bus"),
+        ("echo ssh.service enabled; echo cut short >&2; exit 1", "cut short"),
+        ("exit 0", "listed no units"),
+        ("kill -9 $$", "exit code|Killed"),
+    ],
+)
+def test_a_failing_systemctl_is_not_a_missing_unit(shell, script, said):
+    shell.stub("systemctl", script)
+    with pytest.raises(BosunError, match=said):
+        provision.service_unit_present(Wsl(shell, "Ubuntu-24.04"), ENGINE)
+
+
+NO_ANSWER = [
+    Result(124, "", "timed out", timed_out=True),
+    Result(ABSENT, "", "timed out", timed_out=True),
+    Result(4294967295, "wsl.exe failed"),
+    Result(1),
+]
+
+
+@pytest.mark.parametrize("answer", NO_ANSWER)
+@pytest.mark.parametrize("probe", ["command -v docker", "list-unit-files"])
+def test_an_engine_probe_without_an_answer_stops_the_run(probe, answer):
+    runner = healthy_machine().on(probe, answer)
+    with pytest.raises(BosunError, match="could not find out whether"):
+        provision.ensure_engine(Wsl(runner, "Ubuntu-24.04"), resolve(), DOCKER, lambda _: None)
+    assert all(runner.read_flags), "something was changed"
+
+
+def ensure_engine(before, after):
+    """Run ensure_engine; each pair is (engine, unit) around the package install."""
+    runner = FakeRunner()
+
+    def answer(index):
+        def reply(_joined):
+            there = (after if runner.ran("install -y") else before)[index]
+            return there if isinstance(there, Result) else Result(0 if there else ABSENT)
+
+        return reply
+
+    runner.on("command -v docker", answer(0)).on("list-unit-files", answer(1))
+    try:
+        provision.ensure_engine(Wsl(runner, "Ubuntu-24.04"), resolve(), DOCKER, lambda _: None)
+    except BosunError as exc:
+        return runner, str(exc)
+    return runner, ""
+
+
+@pytest.mark.parametrize(
+    "before,after,missing",
+    [
+        ((True, False), (True, False), "(missing: docker.service)"),
+        ((True, False), (False, False), "(missing: the docker command and docker.service)"),
+        ((False, False), (True, False), "(missing: docker.service)"),
+        ((False, False), (False, True), "(missing: the docker command)"),
+    ],
+)
+def test_an_engine_that_was_found_is_never_purged(before, after, missing):
+    runner, error = ensure_engine(before, after)
+    assert missing in error
+    assert not runner.ran("purge")
+    assert not runner.ran("download.docker.com")
+
+
+@pytest.mark.parametrize("answer", NO_ANSWER)
+def test_a_probe_that_fails_after_the_install_purges_nothing(answer):
+    for after in ((answer, False), (False, answer)):
+        runner, error = ensure_engine((False, False), after)
+        assert "could not find out whether" in error
+        assert not runner.ran("purge")
+
+
+def test_apt_may_not_remove_an_engine_that_was_found():
+    """Installing the distro's packages over a conflicting one would replace it."""
+    runner, error = ensure_engine((True, False), (True, True))
+    assert not error
+    assert runner.ran("install -y --no-install-recommends --no-remove docker.io")
+    runner, error = ensure_engine((False, False), (True, True))
+    assert not error
+    assert not runner.ran("--no-remove")
+
+
+def test_the_conflicts_are_purged_when_there_is_no_engine():
+    runner, _ = ensure_engine((False, False), (False, False))
+    assert runner.ran("apt-get -y purge docker.io")

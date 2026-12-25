@@ -99,6 +99,12 @@ Run 'bosun up' to repair, or 'bosun up --verbose' to see each step.
 (It falls back to `+`/`x` markers when the console can't encode the glyphs,
 which on Windows is any time you pipe the output.)
 
+When `wsl.exe` does not answer, or fails to list the distros, bosun does not take
+that for "no distro". `status` reports a failed check with what `wsl.exe` said,
+and `up`, `down`, `shrink`, `keepalive` and `kube` stop with that error before
+they change anything. `bosun repair` is the one to try then: it does its recovery
+before it asks for a listing.
+
 ### `bosun keepalive`
 
 The one that stops `docker` mysteriously dying.
@@ -296,6 +302,25 @@ Env vars: `BOSUN_TOML`, `BOSUN_DISTRO`, `BOSUN_USER`, `BOSUN_ENGINE`,
 `BOSUN_EXPOSE`, `BOSUN_HOST`, `BOSUN_PORT`, `BOSUN_TLS_PORT`, `BOSUN_CONTEXT`,
 `BOSUN_INSTALL_CLI`, `BOSUN_KEEPALIVE`, `BOSUN_KUBERNETES`,
 `BOSUN_KUBE_PROVIDER`, `BOSUN_KUBE_CHANNEL`, `BOSUN_VHDX`.
+
+### Which distro
+
+A distro you name, with `--distro`, `BOSUN_DISTRO` or `[distro].name`, is matched
+exactly, though not on case, which WSL ignores too: `bosun up` uses that one or
+installs it, and the other commands say when it is not registered. If you name
+none, the default is `Ubuntu-26.04`, and when that is not registered bosun uses
+the first distro whose name contains `[distro].match` (`ubuntu`). A `bosun.toml`
+that only repeats the default name counts as naming none. `bosun down` never uses
+a similar distro.
+
+## An engine that is already there
+
+`bosun up` never removes an engine it finds in the distro. If `docker` is on the
+distro's `PATH` but systemd has no `docker.service`, it tries to add the distro's
+own packages, without letting apt remove anything, and otherwise stops and says
+what is missing. It only replaces the distro's packages with the vendor's when
+the distro has confirmed that neither the command nor the service is there. A
+check that fails or times out stops the run instead.
 
 ## Exposure modes
 

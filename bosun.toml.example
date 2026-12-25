@@ -12,12 +12,13 @@
 # Check what a given config actually resolves to with:  bosun config
 
 [distro]
-# The WSL distro to install and target.
+# The WSL distro to install and target. Any name but this default is exact: that
+# distro is used, or installed, and no other.
 name = "Ubuntu-26.04"
 
-# Substring used to adopt an already-installed distro when `name` is absent —
-# so an existing Ubuntu-22.04 gets reused instead of a second distro being
-# installed next to it.
+# Substring used to adopt an already-installed distro when `name` is the default
+# and is absent — so an existing Ubuntu-22.04 gets reused instead of a second
+# distro being installed next to it.
 match = "ubuntu"
 
 # Linux username inside the distro. Leave empty to reuse the distro's existing

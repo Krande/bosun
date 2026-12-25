@@ -2,8 +2,6 @@
 
 from __future__ import annotations
 
-import os
-import shutil
 import subprocess
 
 import pytest
@@ -21,7 +19,7 @@ from bosun.exec import (
     command_line,
     decode_output,
 )
-from fakes import FakeRunner
+from fakes import FakeRunner, LocalBash, needs_bash
 
 
 def test_wsl_targets_the_named_distro():
@@ -70,24 +68,6 @@ def test_read_file_returns_empty_when_absent():
     assert Wsl(runner, "Ubuntu-24.04").read_file("/nope") == ""
 
 
-class LocalBash:
-    """Runs what Wsl sends into the distro in this machine's own shell instead."""
-
-    def __init__(self):
-        self.read_flags: list[bool] = []
-
-    def run(self, cmd, *, read_only=False, timeout=None, **_):
-        self.read_flags.append(read_only)
-        inner = list(cmd)[list(cmd).index("--") + 1 :]
-        res = subprocess.run(inner, capture_output=True, text=True, timeout=timeout)
-        return Result(res.returncode, res.stdout, res.stderr)
-
-
-needs_bash = pytest.mark.skipif(
-    os.name == "nt" or shutil.which("bash") is None, reason="needs a native bash"
-)
-
-
 @needs_bash
 def test_read_existing_file_in_a_real_shell(tmp_path):
     runner = LocalBash()
@@ -122,7 +102,7 @@ def test_read_existing_file_rejects_what_is_there_but_unreadable(tmp_path, kind)
         Result(0),
         Result(1, "", "the distro did not answer"),
         Result(124, "", "timed out", timed_out=True),
-        Result(bosun_exec.MISSING_FILE, "", "timed out", timed_out=True),
+        Result(bosun_exec.ABSENT, "", "timed out", timed_out=True),
         Result(4294967295),
     ],
 )
@@ -386,6 +366,25 @@ def test_a_child_that_outlives_the_kill_still_times_out(monkeypatch):
 
     assert res.timed_out
     assert "timed out after 1s" in res.stderr
+
+
+def test_a_timeout_names_the_script_not_its_envelope(monkeypatch):
+    monkeypatch.setattr(bosun_exec.subprocess, "Popen", lambda *a, **k: StubProc())
+    monkeypatch.setattr(bosun_exec, "kill_tree", lambda _proc: None)
+
+    res = Wsl(SubprocessRunner(), "Ubuntu-24.04").sh("systemctl is-active docker", timeout=1)
+
+    assert res.stderr == "timed out after 1s: systemctl is-active docker"
+
+
+def test_a_command_that_cannot_be_started_is_a_result(tmp_path):
+    """run() promises never to raise, whatever the reason."""
+    path = tmp_path / "tool"
+    path.write_text("not a program")
+    path.chmod(0o644)
+
+    assert SubprocessRunner().run([str(path)]).returncode not in (0, 127)
+    assert SubprocessRunner().run([str(tmp_path / "missing")]).returncode == 127
 
 
 def test_kill_tree_ends_descendants_on_windows(monkeypatch):
