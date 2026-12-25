@@ -133,6 +133,7 @@ provider = ""
 
 # pkgs.k8s.io channel, e.g. "v1.31". Empty asks dl.k8s.io what stable is.
 # There is no "latest" channel — every URL names one minor — so something has
-# to choose. Either way bosun realigns to the cluster's own minor once a
-# cluster is known, because kubectl supports only one minor of skew.
+# to choose. While this is empty, setup also realigns kubectl to the minor of
+# the cluster in your kubeconfig, because kubectl supports only one minor of
+# skew. A channel set here is kept, and a skew is only warned about.
 channel = ""

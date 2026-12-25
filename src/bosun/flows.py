@@ -289,10 +289,26 @@ def _install_kube(wsl: Wsl, cfg: Config, log: Logger, user: str) -> None:
     kubectl.ensure_installed(provision.apt_install, provision.apt_update)
 
     name = str(cfg.kubernetes.get("provider") or "").strip()
-    if not name:
-        return
+    provider = providers.get(name) if name else None
+    if provider is not None:
+        _install_provider(wsl, cfg, provider, log, user)
 
-    provider = providers.get(name)
+    # After the provider: reaching the cluster can take its credential plugin,
+    # and a kubeconfig the user can read.
+    kubectl.align_to_server(
+        kubectl.server_version(user), provision.apt_install, provision.apt_update
+    )
+
+    if provider is not None and provider.next_steps:
+        log(f"next, inside the distro as {user}:")
+        for step in provider.next_steps:
+            log(f"  {step}")
+
+
+def _install_provider(
+    wsl: Wsl, cfg: Config, provider: providers.Provider, log: Logger, user: str
+) -> None:
+    """Install a provider's CLI and extra tools."""
     tools = kube_mod.ProviderTools(wsl, cfg, provider, log)
     tools.ensure_installed(provision.apt_install, provision.apt_update)
 
@@ -306,11 +322,6 @@ def _install_kube(wsl: Wsl, cfg: Config, log: Logger, user: str) -> None:
     # Last: everything above ran as root, and a root-owned kubeconfig is
     # invisible from the user's own shell.
     tools.fix_credential_ownership(user)
-
-    if provider.next_steps:
-        log(f"next, inside the distro as {user}:")
-        for step in provider.next_steps:
-            log(f"  {step}")
 
 
 def kube(runner: Runner, cfg: Config, log: Logger, action: str) -> int:
