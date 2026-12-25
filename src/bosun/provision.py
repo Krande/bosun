@@ -250,14 +250,25 @@ def configure_daemon(wsl: Wsl, cfg: Config, spec: EngineSpec, log: Callable[[str
     Only writes when the live file does not already express the desired state,
     so a no-op ``bosun up`` does not restart the engine and kill containers.
     """
-    current = wsl.read_file(spec.daemon_json)
+    override_dir = f"/etc/systemd/system/{spec.service}.service.d"
+    override_path = f"{override_dir}/bosun.conf"
+
+    # Both read before either is written, so a failed read changes nothing.
+    current = wsl.read_existing_file(spec.daemon_json)
+    current_override = wsl.read_existing_file(override_path)
     changed = False
 
     if daemonjson.needs_update(current, cfg, spec):
         log(f"writing {spec.daemon_json}")
         wsl.sh(f"mkdir -p {spec.daemon_dir()}", user="root", timeout=15)
         if current.strip():
-            wsl.sh(f"cp {spec.daemon_json} {spec.daemon_json}.bosun.bak", user="root", timeout=15)
+            backup = f"{spec.daemon_json}.bosun.bak"
+            res = wsl.sh(f"cp {spec.daemon_json} {backup}", user="root", timeout=15)
+            if not res.ok:
+                raise BosunError(
+                    f"could not back up {spec.daemon_json} to {backup}, so it was left as is: "
+                    f"{res.stderr.strip() or res.returncode}"
+                )
         res = wsl.write_file(spec.daemon_json, daemonjson.render(current, cfg, spec), mode="0644")
         if not res.ok:
             raise BosunError(f"could not write {spec.daemon_json}: {res.stderr.strip()}")
@@ -265,10 +276,8 @@ def configure_daemon(wsl: Wsl, cfg: Config, spec: EngineSpec, log: Callable[[str
     else:
         log(f"{spec.daemon_json} already correct")
 
-    override_dir = f"/etc/systemd/system/{spec.service}.service.d"
-    override_path = f"{override_dir}/bosun.conf"
     want_override = daemonjson.systemd_override(spec)
-    if wsl.read_file(override_path).strip() != want_override.strip():
+    if current_override.strip() != want_override.strip():
         log("writing the systemd drop-in")
         wsl.sh(f"mkdir -p {override_dir}", user="root", timeout=15)
         # Checked, unlike before: a failed write here left the packaged unit's

@@ -150,11 +150,20 @@ def down(
     Guarded by an explicit confirmation because this is unrecoverable: images,
     volumes, and any work left in the distro's filesystem all go with it, and
     there is no WSL equivalent of a recycle bin.
+
+    Acts on the configured name only. The other commands adopt a similarly
+    named distro, but here that would delete one nobody named.
     """
     name = distro.find(runner, cfg)
     if name is None:
         log(f"no WSL distro matching {cfg.distro_name!r} is registered; nothing to do")
         return 0
+    if name != cfg.distro_name:
+        log(
+            f"no WSL distro named {cfg.distro_name!r} is registered. {name!r} is similar, but "
+            f"was left alone; to unregister it, run: bosun down --distro {name}"
+        )
+        return 1
 
     if not assume_yes and not confirm(
         f"Unregister WSL distro {name!r}? This permanently deletes everything in it"

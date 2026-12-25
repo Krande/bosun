@@ -237,3 +237,50 @@ def test_nothing_is_killed_when_there_is_no_stray():
     wsl = Wsl(runner, "Ubuntu-24.04")
     assert provision.stop_stray_daemons(wsl, DOCKER, lambda _: None) is False
     assert not runner.ran("kill")
+
+
+# ── daemon.json and the systemd drop-in ────────────────────────────────────
+
+DAEMON_JSON = "/etc/docker/daemon.json"
+DROP_IN = "/etc/systemd/system/docker.service.d/bosun.conf"
+
+
+def configure(runner):
+    return provision.configure_daemon(
+        Wsl(runner, "Ubuntu-24.04"), resolve(), DOCKER, lambda _: None
+    )
+
+
+def test_missing_daemon_files_are_created_without_a_backup():
+    runner = FakeRunner().missing(DAEMON_JSON).missing(DROP_IN)
+    assert configure(runner) is True
+    assert runner.ran(f"write {DAEMON_JSON}")
+    assert runner.ran(f"write {DROP_IN}")
+    assert not runner.ran("cp ")
+
+
+@pytest.mark.parametrize("path", [DAEMON_JSON, DROP_IN])
+def test_nothing_is_written_when_a_daemon_file_cannot_be_read(path):
+    runner = FakeRunner().missing(DAEMON_JSON).missing(DROP_IN)
+    runner.on(f"cat {path}", Result(124, "", "timed out", timed_out=True))
+    runner.on(f"[ -e {path} ]", Result(0))
+    with pytest.raises(BosunError, match=path):
+        configure(runner)
+    assert all(runner.read_flags), "something was written"
+
+
+def test_daemon_json_is_backed_up_before_it_is_changed():
+    runner = FakeRunner().out(f"cat {DAEMON_JSON}", '{"debug": true}').missing(DROP_IN)
+    configure(runner)
+    order = runner.displays
+    backup = next(i for i, d in enumerate(order) if d.startswith("cp "))
+    write = next(i for i, d in enumerate(order) if d.startswith(f"write {DAEMON_JSON}"))
+    assert backup < write
+
+
+def test_a_failed_backup_stops_the_write():
+    runner = FakeRunner().out(f"cat {DAEMON_JSON}", '{"debug": true}').missing(DROP_IN)
+    runner.fail(f"cp {DAEMON_JSON}", "No space left on device")
+    with pytest.raises(BosunError, match="No space left"):
+        configure(runner)
+    assert not runner.ran("write ")

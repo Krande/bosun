@@ -15,7 +15,7 @@ from collections.abc import Callable, Sequence
 from bosun import daemonjson
 from bosun.config import resolve
 from bosun.engines import DOCKER
-from bosun.exec import Result
+from bosun.exec import MISSING_FILE, Result
 
 
 class FakeRunner:
@@ -45,6 +45,10 @@ class FakeRunner:
 
     def out(self, substring: str, stdout: str) -> FakeRunner:
         return self.on(substring, Result(0, stdout))
+
+    def missing(self, path: str) -> FakeRunner:
+        """``path`` does not exist in the distro: cat fails and the probe confirms it."""
+        return self.fail(f"cat {path}").on(f"[ -e {path} ]", Result(MISSING_FILE))
 
     def run(
         self,
