@@ -12,7 +12,7 @@ import pytest
 from bosun import flows
 from bosun.config import resolve
 from bosun.engines import UnsupportedEngine
-from bosun.exec import BosunError, Result
+from bosun.exec import ABSENT, BosunError, Result
 from fakes import FakeRunner, healthy_machine
 
 
@@ -79,8 +79,8 @@ def test_up_skips_systemd_requirement_when_disabled():
 
 def test_up_installs_the_engine_when_absent():
     runner = healthy_machine()
-    runner.fail("command -v docker")
-    runner.out("list-unit-files", "")
+    runner.on("command -v docker", Result(ABSENT))
+    runner.on("list-unit-files", Result(ABSENT))
     # The engine never appears on PATH in this fake, so the run ends in the
     # honest failure rather than a false success — what matters is that it
     # tried to install before giving up.
@@ -92,8 +92,8 @@ def test_up_installs_the_engine_when_absent():
 def test_engine_install_falls_back_to_the_upstream_repo():
     """Distro packages are tried first; the vendor repo is the fallback."""
     runner = healthy_machine()
-    runner.fail("command -v docker")
-    runner.out("list-unit-files", "")
+    runner.on("command -v docker", Result(ABSENT))
+    runner.on("list-unit-files", Result(ABSENT))
     with pytest.raises(BosunError):
         flows.up(runner, resolve(), lambda _: None, prompt=False)
     assert runner.ran("download.docker.com")
@@ -279,3 +279,129 @@ def test_shrink_without_a_distro_fails_clearly():
     runner = FakeRunner().out("wsl.exe -l -q", "")
     with pytest.raises(BosunError, match="registered"):
         flows.shrink(runner, resolve(), lambda _: None)
+
+
+# ── a listing that fails ───────────────────────────────────────────────────
+
+TIMED_OUT = Result(124, "", "timed out after 20s", timed_out=True)
+
+
+@pytest.fixture
+def silent_wsl(registered_distros):
+    """A machine with a distro whose wsl.exe does not answer a listing."""
+    registered_distros(1)
+    return healthy_machine().on("wsl.exe -l", TIMED_OUT)
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        lambda r: flows.up(r, resolve(), lambda _: None, prompt=False),
+        lambda r: flows.down(r, exact(), lambda _: None, lambda _: True, assume_yes=True),
+        lambda r: flows.shrink(r, resolve(), lambda _: None),
+        lambda r: flows.keepalive(r, resolve(), lambda _: None, "on"),
+        lambda r: flows.kube(r, resolve(), lambda _: None, "setup"),
+    ],
+    ids=["up", "down", "shrink", "keepalive", "kube"],
+)
+def test_a_failed_listing_stops_the_command_unchanged(silent_wsl, command):
+    with pytest.raises(BosunError, match="timed out after 20s"):
+        command(silent_wsl)
+    assert all(silent_wsl.read_flags), "something was changed"
+
+
+def test_status_reports_a_failed_listing_as_a_failed_check(silent_wsl):
+    out: list[str] = []
+    assert flows.status(silent_wsl, resolve(), log_to(out)) == 1
+    [line] = [ln for ln in "\n".join(out).splitlines() if "distro registered ." in ln]
+    assert "timed out after 20s" in line
+
+
+def test_repair_recovers_before_it_lists(silent_wsl):
+    """It exists for a WSL that does not answer, so it must get that far."""
+    with pytest.raises(BosunError, match="could not list"):
+        flows.repair(silent_wsl, resolve(), lambda _: None)
+    order = silent_wsl.displays
+    assert order.index("wsl.exe --shutdown") < order.index("wsl.exe -l -q")
+
+
+def test_repair_goes_on_once_the_listing_works_again(registered_distros):
+    registered_distros(1)
+    runner = healthy_machine()
+
+    def listing(_joined):
+        return Result(0, "Ubuntu-24.04\n") if runner.ran("--shutdown") else TIMED_OUT
+
+    runner.on("wsl.exe -l -q", listing)
+    assert flows.repair(runner, resolve(), lambda _: None) == 0
+
+
+@pytest.mark.parametrize("listing", [Result(0), TIMED_OUT, Result(127, "", "no wsl.exe")])
+def test_up_installs_on_a_machine_without_a_distro(listing):
+    """Including one without WSL, where the listing itself cannot work."""
+    runner = healthy_machine().on("wsl.exe -l", listing)
+    flows.up(runner, resolve(), lambda _: None, prompt=False)
+    assert runner.ran("wsl.exe --install -d Ubuntu-26.04 --no-launch")
+
+
+# ── a distro named by the user ─────────────────────────────────────────────
+
+
+@pytest.fixture
+def similar_only():
+    """Only Ubuntu-22.04 is registered, and exact() names Ubuntu-24.04."""
+    return healthy_machine("Ubuntu-22.04")
+
+
+def test_up_installs_the_named_distro_and_leaves_a_similar_one_alone(similar_only):
+    flows.up(similar_only, exact(), lambda _: None, prompt=False)
+    assert similar_only.ran("wsl.exe --install -d Ubuntu-24.04")
+    assert not any("Ubuntu-22.04" in " ".join(call) for call in similar_only.calls)
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        lambda r: flows.status(r, exact(), lambda _: None),
+        lambda r: flows.keepalive(r, exact(), lambda _: None, "on", distro_name="Ubuntu-24.04"),
+        lambda r: flows.kube(r, exact(), lambda _: None, "setup"),
+        lambda r: flows.repair(r, exact(), lambda _: None),
+    ],
+    ids=["status", "keepalive", "kube", "repair"],
+)
+def test_no_command_uses_a_similar_distro_instead(similar_only, command):
+    assert command(similar_only) == 1
+    assert not any("-d" in call for call in similar_only.calls)
+
+
+def test_shrink_does_not_use_a_similar_distro_instead(similar_only):
+    with pytest.raises(BosunError, match=r"Ubuntu-24\.04"):
+        flows.shrink(similar_only, exact(), lambda _: None)
+    assert not any("-d" in call for call in similar_only.calls)
+
+
+def test_down_uses_the_registered_spelling():
+    cfg = resolve(overrides={"distro": {"name": "ubuntu-24.04"}})
+    runner = healthy_machine()
+    assert flows.down(runner, cfg, lambda _: None, lambda _: True) == 0
+    assert runner.ran("--unregister Ubuntu-24.04")
+
+
+def test_the_logon_item_supervises_without_a_listing(silent_wsl, monkeypatch):
+    """At logon WSL may not answer yet, and the supervisor does its own retries."""
+    supervised = []
+    monkeypatch.setattr(
+        "bosun.keepalive.KeepAlive.supervise", lambda _self, name: supervised.append(name) or 0
+    )
+    name = "Ubuntu-24.04"
+    assert flows.keepalive(silent_wsl, exact(), lambda _: None, "supervise", distro_name=name) == 0
+    assert supervised == [name]
+    assert not silent_wsl.ran("wsl.exe -l")
+
+
+def test_the_keepalive_of_a_distro_that_is_gone_can_be_turned_off():
+    runner = FakeRunner().out("wsl.exe -l -q", "").fail("-u root -- true")
+    out: list[str] = []
+    args = (runner, exact(), log_to(out), "off")
+    assert flows.keepalive(*args, distro_name="Ubuntu-24.04") == 0
+    assert any("NOT re-armed at logon" in line for line in out)

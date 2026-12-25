@@ -2,12 +2,19 @@
 
 from __future__ import annotations
 
+import pathlib
+import sys
+import types
+
 import pytest
 
 from bosun import distro
 from bosun.config import resolve
-from bosun.exec import BosunError, Result, Wsl
-from fakes import FakeRunner
+from bosun.exec import ABSENT, BosunError, Result, Wsl
+from fakes import FakeRunner, LocalBash, needs_bash
+
+# The real one: conftest replaces the module's for every test.
+registered_count = distro.registered_count
 
 
 def test_lists_quiet_output():
@@ -40,6 +47,103 @@ def test_verbose_fallback_strips_the_default_marker():
     assert distro.list_distros(runner) == ["Ubuntu-24.04", "Debian"]
 
 
+# What wsl.exe does when it cannot list anything. It prints its own messages on
+# stdout, translated, and exits with -1.
+TIMED_OUT = Result(124, "", "timed out after 20s: wsl.exe -l -q", timed_out=True)
+NO_DISTRO = Result(4294967295, "Det finnes ingen\ninstallerte distribusjoner.\n")
+LISTING_FAILURES = [
+    TIMED_OUT,
+    Result(124, "Ubuntu-24.04\n", "timed out", timed_out=True),
+    Result(4294967295, "Tjenesten svarer ikke.\nError code: Wsl/Service/E_FAIL\n"),
+    Result(127, "", "wsl.exe not found"),
+    Result(0, "En melding som ikke er et navn\n"),
+]
+
+
+@pytest.mark.parametrize("failure", LISTING_FAILURES)
+def test_a_failed_listing_is_not_an_empty_one(failure, registered_distros):
+    registered_distros(1)
+    with pytest.raises(BosunError, match="could not list") as exc:
+        distro.list_distros(FakeRunner().on("wsl.exe -l", failure))
+    assert failure.reason in str(exc.value)
+
+
+@pytest.mark.parametrize("failure", LISTING_FAILURES)
+def test_the_registry_confirms_that_there_is_no_distro(failure):
+    """Also how a machine without WSL answers, where `up` has to go on to install."""
+    assert distro.list_distros(FakeRunner().on("wsl.exe -l", failure)) == []
+
+
+@pytest.mark.parametrize("error", [PermissionError("denied"), ImportError("no winreg")])
+def test_an_unreadable_registry_confirms_nothing(error, registered_distros):
+    registered_distros(error)
+    with pytest.raises(BosunError, match=str(error)):
+        distro.list_distros(FakeRunner().on("wsl.exe -l", TIMED_OUT))
+
+
+def test_the_message_for_no_distro_is_never_read_as_a_name():
+    runner = FakeRunner().out("wsl.exe -l -q", "").on("wsl.exe -l -v", NO_DISTRO)
+    assert distro.list_distros(runner) == []
+    # The same text with a zero exit code, which nothing rules out on old builds.
+    runner.out("wsl.exe -l -v", NO_DISTRO.stdout)
+    assert distro.list_distros(runner) == []
+
+
+def test_a_distro_only_the_registry_knows_is_not_none(registered_distros):
+    registered_distros(1)
+    runner = FakeRunner().out("wsl.exe -l -q", "").on("wsl.exe -l -v", NO_DISTRO)
+    with pytest.raises(BosunError, match="the registry has 1"):
+        distro.list_distros(runner)
+
+
+class FakeKey(list):
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_):
+        return False
+
+
+class FakeWinreg(types.ModuleType):
+    HKEY_CURRENT_USER = "HKCU"
+
+    def __init__(self, subkeys):
+        super().__init__("winreg")
+        self.subkeys = subkeys
+
+    def OpenKey(self, root, path):
+        assert (root, path) == ("HKCU", distro.LXSS_KEY)
+        if isinstance(self.subkeys, Exception):
+            raise self.subkeys
+        return FakeKey(self.subkeys)
+
+    def QueryInfoKey(self, key):
+        return len(key), 0, 0
+
+    def EnumKey(self, key, index):
+        return key[index]
+
+
+@pytest.mark.parametrize(
+    "subkeys,count",
+    [
+        (FileNotFoundError(), 0),
+        ([], 0),
+        (["DiskMounts"], 0),
+        (["{11111111-2222-3333-4444-555555555555}", "DiskMounts"], 1),
+    ],
+)
+def test_registered_distros_are_the_guid_subkeys(monkeypatch, subkeys, count):
+    monkeypatch.setitem(sys.modules, "winreg", FakeWinreg(subkeys))
+    assert registered_count() == count
+
+
+def test_an_unreadable_registry_key_raises(monkeypatch):
+    monkeypatch.setitem(sys.modules, "winreg", FakeWinreg(PermissionError()))
+    with pytest.raises(PermissionError):
+        registered_count()
+
+
 def test_find_prefers_the_configured_name():
     runner = FakeRunner().out("wsl.exe -l -q", "Ubuntu-22.04\nUbuntu-26.04\n")
     assert distro.find(runner, resolve()) == "Ubuntu-26.04"
@@ -58,8 +162,63 @@ def test_find_returns_none_when_nothing_matches():
 
 def test_find_respects_a_configured_match():
     runner = FakeRunner().out("wsl.exe -l -q", "Debian\n")
-    cfg = resolve(overrides={"distro": {"name": "Debian-13", "match": "debian"}})
+    cfg = resolve(overrides={"distro": {"match": "debian"}})
     assert distro.find(runner, cfg) == "Debian"
+
+
+DEFAULT = resolve(env={}).distro_name
+
+
+@pytest.mark.parametrize(
+    "flag,env,toml,adopts",
+    [
+        (None, None, None, True),
+        (None, None, DEFAULT, True),
+        (None, None, DEFAULT.lower(), True),
+        (None, None, "Ubuntu-24.04", False),
+        (None, DEFAULT, None, False),
+        (None, "Ubuntu-24.04", None, False),
+        (DEFAULT, None, None, False),
+        (DEFAULT, None, DEFAULT, False),
+        ("Ubuntu-24.04", None, None, False),
+    ],
+)
+def test_only_the_default_name_adopts_another_distro(tmp_path, flag, env, toml, adopts):
+    path = tmp_path / "bosun.toml"
+    path.write_text(f'[distro]\nname = "{toml}"\n' if toml else "", encoding="utf-8")
+    cfg = resolve(
+        str(path),
+        {"distro": {"name": flag}} if flag else None,
+        {"BOSUN_DISTRO": env} if env else {},
+    )
+    runner = FakeRunner().out("wsl.exe -l -q", "Ubuntu-22.04\n")
+    assert distro.find(runner, cfg) == ("Ubuntu-22.04" if adopts else None)
+
+
+def test_the_shipped_example_config_still_adopts():
+    example = pathlib.Path(__file__).resolve().parent.parent / "bosun.toml.example"
+    runner = FakeRunner().out("wsl.exe -l -q", "Ubuntu-22.04\n")
+    assert distro.find(runner, resolve(str(example), env={})) == "Ubuntu-22.04"
+
+
+def test_case_does_not_matter_and_the_registered_spelling_is_used():
+    runner = FakeRunner().out("wsl.exe -l -q", "Ubuntu-24.04\nDebian\n")
+    assert distro.find(runner, resolve(overrides={"distro": {"name": "debian"}})) == "Debian"
+
+
+@pytest.mark.parametrize("name", [None, "Ubuntu-24.04"])
+def test_an_install_does_not_end_in_a_different_distro(name):
+    """The one that turned up is not the one that was asked for."""
+    runner = FakeRunner()
+    runner.on(
+        "wsl.exe -l -q",
+        lambda _: Result(0, "Ubuntu-22.04\n" if runner.ran("--install") else ""),
+    )
+    wanted = name or DEFAULT
+    runner.fail(f"-d {wanted} -u root -- true")
+    cfg = resolve(overrides={"distro": {"name": name}} if name else None, env={})
+    with pytest.raises(BosunError, match=wanted):
+        distro.ensure_ready(runner, cfg, lambda _: None)
 
 
 def test_launchable_probes_a_root_shell():
@@ -109,6 +268,14 @@ def test_install_does_not_retry_a_genuine_failure():
     assert runner.ran("winget install")
 
 
+def test_another_distro_is_not_replaced_by_an_ubuntu_from_winget():
+    runner = FakeRunner().fail("wsl.exe --install", stderr="no internet connection")
+    cfg = resolve(overrides={"distro": {"name": "Debian"}})
+    with pytest.raises(BosunError, match=r"could not install Debian\. Install it manually"):
+        distro.install(runner, cfg, lambda _: None)
+    assert not runner.ran("winget")
+
+
 def test_register_prefers_wsl_over_a_launcher():
     """Recent WSL ships distros as archives and installs no launcher at all."""
     runner = FakeRunner()
@@ -142,6 +309,10 @@ def test_launcher_names_follow_the_distro(name, expected):
         ("Ubuntu-24.04", "Canonical.Ubuntu.2404"),
         ("Ubuntu-22.04", "Canonical.Ubuntu.2204"),
         ("Ubuntu", "Canonical.Ubuntu"),
+        ("ubuntu-24.04", "Canonical.Ubuntu.2404"),
+        ("Debian", None),
+        ("Ubuntu-Preview", None),
+        ("my-ubuntu-24.04", None),
     ],
 )
 def test_winget_id_mapping(name, expected):
@@ -175,14 +346,14 @@ def test_no_prompt_mode_fails_instead_of_asking():
 
 
 def test_group_membership_is_a_noop_when_already_present():
-    runner = FakeRunner().on("grep -qx docker", Result(0))
+    runner = FakeRunner().on("id -nG", Result(0))
     wsl = Wsl(runner, "Ubuntu-24.04")
     assert distro.ensure_in_group(wsl, "dev", "docker", lambda _: None) is False
     assert not runner.ran("usermod -aG docker")
 
 
 def test_group_membership_is_added_when_missing():
-    runner = FakeRunner().on("grep -qx docker", Result(1))
+    runner = FakeRunner().on("id -nG", Result(ABSENT))
     wsl = Wsl(runner, "Ubuntu-24.04")
     assert distro.ensure_in_group(wsl, "dev", "docker", lambda _: None) is True
     assert runner.ran("usermod -aG docker dev")
@@ -190,7 +361,7 @@ def test_group_membership_is_added_when_missing():
 
 def test_provisioning_never_writes_a_sudoers_file():
     """bosun uses `wsl -u root` instead; a stale NOPASSWD file is a real risk."""
-    runner = FakeRunner().on("grep -qx docker", Result(1))
+    runner = FakeRunner().on("id -nG", Result(ABSENT))
     wsl = Wsl(runner, "Ubuntu-24.04")
     distro.ensure_in_group(wsl, "dev", "docker", lambda _: None)
     assert not any("sudoers" in " ".join(c) for c in runner.calls)
@@ -285,7 +456,7 @@ def test_a_new_account_gets_a_generated_password_without_a_console(monkeypatch):
         raise EOFError
 
     monkeypatch.setattr("bosun.distro.getpass.getpass", no_console)
-    runner = FakeRunner().on("id -u dev", Result(1))
+    runner = FakeRunner().on("id -u dev", Result(ABSENT))
     logs: list[str] = []
 
     distro.ensure_user(Wsl(runner, "Ubuntu-24.04"), "dev", logs.append)
@@ -298,9 +469,61 @@ def test_a_new_account_gets_a_generated_password_without_a_console(monkeypatch):
 def test_the_password_never_reaches_the_command_line(monkeypatch):
     """It goes on stdin so it cannot appear in a process listing."""
     monkeypatch.setattr("bosun.distro.getpass.getpass", lambda _p: "hunter2")
-    runner = FakeRunner().on("id -u dev", Result(1))
+    runner = FakeRunner().on("id -u dev", Result(ABSENT))
 
     distro.ensure_user(Wsl(runner, "Ubuntu-24.04"), "dev", lambda _: None)
 
     assert any("hunter2" in (s or "") for s in runner.stdins)
     assert not any("hunter2" in " ".join(c) for c in runner.calls)
+
+
+# ── is the user there, and in the group ────────────────────────────────────
+
+
+@needs_bash
+@pytest.mark.parametrize(
+    "script,created",
+    [("echo 1000", False), ("echo 'no such user' >&2; exit 1", True), ("exit 3", None)],
+)
+def test_user_probe_in_a_real_shell(tmp_path, script, created):
+    shell = LocalBash(tmp_path)
+    for name, body in {"id": script, "useradd": "echo made >&2; exit 9", "usermod": ""}.items():
+        shell.stub(name, body)
+    wsl, logs = Wsl(shell, "Ubuntu-24.04"), []
+    if created is False:
+        distro.ensure_user(wsl, "dev", logs.append)
+        assert logs == ["user dev exists"]
+    else:
+        with pytest.raises(BosunError, match="could not create" if created else "could not find"):
+            distro.ensure_user(wsl, "dev", logs.append)
+        assert logs == (["creating user dev"] if created else [])
+
+
+@needs_bash
+@pytest.mark.parametrize(
+    "script,member",
+    [
+        ("echo dev sudo docker", True),
+        ("echo docker", True),
+        ("echo dev docker-users", False),
+        # A group id without a name makes id fail after printing the others.
+        ("echo dev docker 1234; exit 1", True),
+    ],
+)
+def test_group_probe_in_a_real_shell(tmp_path, script, member):
+    shell = LocalBash(tmp_path)
+    shell.stub("id", script)
+    shell.stub("usermod", "")
+    changed = distro.ensure_in_group(Wsl(shell, "Ubuntu-24.04"), "dev", "docker", lambda _: None)
+    assert changed is not member
+
+
+@pytest.mark.parametrize("answer", [TIMED_OUT, Result(4294967295, "wsl.exe failed"), Result(1)])
+def test_a_user_or_group_probe_without_an_answer_changes_nothing(answer):
+    runner = FakeRunner().on("id -u dev", answer).on("id -nG dev", answer)
+    wsl = Wsl(runner, "Ubuntu-24.04")
+    with pytest.raises(BosunError, match="user dev exists"):
+        distro.ensure_user(wsl, "dev", lambda _: None)
+    with pytest.raises(BosunError, match="dev is in the docker group"):
+        distro.ensure_in_group(wsl, "dev", "docker", lambda _: None)
+    assert all(runner.read_flags)

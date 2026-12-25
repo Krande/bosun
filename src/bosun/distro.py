@@ -28,7 +28,7 @@ from collections.abc import Callable
 
 from . import wslconf
 from .config import Config
-from .exec import BosunError, Result, Runner, Wsl
+from .exec import ABSENT, BosunError, Result, Runner, Wsl
 
 # What useradd will actually accept. Checked before the account is created,
 # because useradd's own refusal is a bare exit code and a message about an
@@ -58,44 +58,87 @@ def generate_password(length: int = 20) -> str:
     return "".join(secrets.choice(alphabet) for _ in range(length))
 
 
+# The only names WSL registers a distro under. A line that is anything else is a
+# message, whatever language it is in.
+DISTRO_NAME = re.compile(r"[A-Za-z0-9._-]+")
+
+# Where WSL keeps its registrations, one GUID-named subkey each. Its service
+# builds every listing from this key.
+LXSS_KEY = r"Software\Microsoft\Windows\CurrentVersion\Lxss"
+
+
+def registered_count() -> int:
+    """How many distros the registry says this user has, without asking wsl.exe.
+
+    Raises OSError when the key cannot be read, and ImportError off Windows.
+    """
+    import winreg
+
+    try:
+        key = winreg.OpenKey(winreg.HKEY_CURRENT_USER, LXSS_KEY)
+    except FileNotFoundError:
+        return 0  # WSL has never run for this user
+    with key:
+        subkeys = [winreg.EnumKey(key, i) for i in range(winreg.QueryInfoKey(key)[0])]
+    return sum(name.startswith("{") for name in subkeys)
+
+
 def list_distros(runner: Runner) -> list[str]:
-    """Registered WSL distro names.
+    """Registered WSL distro names. Empty only when there really are none.
 
     ``wsl.exe -l -q`` emits UTF-16LE, which :func:`~bosun.exec.decode_output`
-    detects. Falls back to the verbose table when the quiet listing
-    comes back empty, whose header is localised (English "NAME", Norwegian
-    "NAVN", ...) and so is skipped by position rather than by matching text.
+    detects. Falls back to the verbose table when the quiet listing comes back
+    empty: it also has the distros that are being installed or converted. Its
+    header is localised (English "NAME", Norwegian "NAVN", ...) and so is
+    skipped by position rather than by matching text.
+
+    wsl.exe does not say "none" in a way that can be relied on: with ``-q`` it
+    prints nothing, with ``-v`` it fails with a localised message and no error
+    code, and where WSL is not installed yet it fails differently again. So
+    "none" is taken from the registry. When that does not confirm it, the answer
+    is not known and BosunError is raised: a distro taken for missing would get
+    a second one installed beside it.
     """
     res = runner.run(["wsl.exe", "-l", "-q"], timeout=20, read_only=True)
-    names = [ln.strip() for ln in (res.stdout or "").splitlines() if ln.strip()]
-    if names:
+    names = [ln.strip() for ln in res.stdout.splitlines() if ln.strip()]
+    if res.ok and not names:
+        res = runner.run(["wsl.exe", "-l", "-v"], timeout=20, read_only=True)
+        rows = [ln.replace("*", " ", 1).split() for ln in res.stdout.splitlines() if ln.strip()]
+        # A row ends in the WSL version, 1 or 2; a line of a message does not.
+        names = [row[0] if row and row[-1].isdigit() else "" for row in rows[1:]]
+    if res.ok and names and all(DISTRO_NAME.fullmatch(name) for name in names):
         return names
 
-    res = runner.run(["wsl.exe", "-l", "-v"], timeout=20, read_only=True)
-    out: list[str] = []
-    for i, line in enumerate([ln for ln in (res.stdout or "").splitlines() if ln.strip()]):
-        if i == 0:  # header row, whatever language it is in
-            continue
-        s = line.strip().lstrip("*").strip()
-        if s:
-            out.append(s.split()[0])
-    return out
+    try:
+        count = registered_count()
+        if count == 0:
+            return []
+        registry = f"the registry has {count}"
+    except (OSError, ImportError) as exc:
+        registry = f"the registry could not be read: {exc}"
+    raise BosunError(f"could not list the WSL distros ({registry}). wsl.exe said: {res.reason}")
+
+
+def named(names: list[str], wanted: str) -> str | None:
+    """``wanted`` as it is registered. WSL ignores case in distro names."""
+    return next((name for name in names if name.lower() == wanted.lower()), None)
+
+
+def similar(names: list[str], cfg: Config) -> str | None:
+    """The first distro whose name contains ``[distro].match``."""
+    return next((n for n in names if cfg.distro_match and cfg.distro_match in n.lower()), None)
 
 
 def find(runner: Runner, cfg: Config) -> str | None:
-    """The distro bosun should target, or None when none is registered.
+    """The distro bosun should target, or None when it is not registered.
 
-    Prefers the configured name exactly; otherwise adopts the first registered
-    distro whose name contains ``[distro].match``, so an existing Ubuntu-22.04
-    is reused rather than a second distro being installed beside it.
+    A name somebody chose is that distro or none. Only the built-in default
+    adopts a similar one, so an existing Ubuntu-22.04 is reused rather than a
+    second distro being installed beside it.
     """
     names = list_distros(runner)
-    if cfg.distro_name in names:
-        return cfg.distro_name
-    for name in names:
-        if cfg.distro_match and cfg.distro_match in name.lower():
-            return name
-    return None
+    name = named(names, cfg.distro_name)
+    return name if name or cfg.distro_chosen else similar(names, cfg)
 
 
 def is_launchable(runner: Runner, name: str, *, timeout: int = 25) -> bool:
@@ -148,9 +191,10 @@ def install(runner: Runner, cfg: Config, log: Callable[[str], None]) -> None:
     if res.ok:
         return
 
-    log(f"wsl --install failed ({res.stderr.strip() or res.returncode}); trying winget")
-    if runner.run(["winget", "--version"], timeout=30, read_only=True).ok:
-        pkg = _winget_id(name)
+    log(f"wsl --install failed ({res.reason})")
+    pkg = _winget_id(name)
+    if pkg and runner.run(["winget", "--version"], timeout=30, read_only=True).ok:
+        log(f"trying winget: {pkg}")
         # winget exits non-zero when the package is already installed, so its
         # exit code cannot distinguish success from failure here; the
         # launchability probe in ensure_ready is the real check.
@@ -174,10 +218,12 @@ def install(runner: Runner, cfg: Config, log: Callable[[str], None]) -> None:
     )
 
 
-def _winget_id(distro_name: str) -> str:
-    """Map a WSL distro name to its winget package id."""
-    digits = "".join(ch for ch in distro_name if ch.isdigit())
-    return f"Canonical.Ubuntu.{digits}" if digits else "Canonical.Ubuntu"
+def _winget_id(distro_name: str) -> str | None:
+    """The winget package that registers this distro, if bosun knows one."""
+    match = re.fullmatch(r"ubuntu(?:-(\d\d)\.(\d\d))?", distro_name.lower())
+    if match is None:
+        return None
+    return "Canonical.Ubuntu" + (f".{match[1]}{match[2]}" if match[1] else "")
 
 
 def _launchers(distro_name: str) -> list[str]:
@@ -229,14 +275,15 @@ def ensure_ready(runner: Runner, cfg: Config, log: Callable[[str], None]) -> str
                 "[distro].install is false"
             )
         install(runner, cfg, log)
-        name = find(runner, cfg) or cfg.distro_name
+        # By name only: a similar distro that turned up is not the one installed.
+        name = named(list_distros(runner), cfg.distro_name) or cfg.distro_name
         if not is_launchable(runner, name):
             register(runner, name, log)
-            name = find(runner, cfg) or name
+            name = named(list_distros(runner), cfg.distro_name) or name
 
     if not is_launchable(runner, name):
         raise BosunError(
-            f"WSL distro {name!r} is registered but will not start. Run 'wsl -l -v' "
+            f"WSL distro {name!r} is not registered or will not start. Run 'wsl -l -v' "
             "to inspect it, start it once manually, then re-run bosun up."
         )
 
@@ -293,7 +340,9 @@ def ensure_user(wsl: Wsl, user: str, log: Callable[[str], None], *, prompt: bool
     because a sudo-capable account with no password is awkward to use later —
     bosun itself never needs it and never stores it.
     """
-    if wsl.ok(f"id -u {user}", user="root", timeout=15):
+    # id exits with 1 for "no such user".
+    probe = f"id -u {user}; rc=$?; [ $rc -ne 1 ] || exit {ABSENT}; exit $rc"
+    if wsl.present(probe, f"user {user} exists", timeout=15):
         log(f"user {user} exists")
     else:
         log(f"creating user {user}")
@@ -338,7 +387,9 @@ def ensure_in_group(wsl: Wsl, user: str, group: str, log: Callable[[str], None])
     sessions, so a change means the caller must restart WSL before the engine is
     usable without sudo.
     """
-    if wsl.ok(f"id -nG {user} | tr ' ' '\\n' | grep -qx {group}", user="root", timeout=15):
+    # On what id prints: it also fails for a group id that has no name.
+    probe = f'case " $(id -nG {user}) " in *" {group} "*) ;; *) exit {ABSENT};; esac'
+    if wsl.present(probe, f"{user} is in the {group} group", timeout=15):
         return False
     res = wsl.sh(f"usermod -aG {group} {user}", user="root", timeout=30)
     if not res.ok:

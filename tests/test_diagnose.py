@@ -60,6 +60,24 @@ def test_a_failed_read_does_not_stop_the_other_checks():
     assert not diagnose.healthy(checks)
 
 
+@pytest.mark.parametrize(
+    "conf,claimed",
+    [
+        ("[boot]\nsystemd=true\n", True),
+        ("[boot]\nsystemd = True\n", True),
+        ("[boot]\nsystemd=1\n", True),
+        ("[boot]\nsystemd=false\n", False),
+        ("[boot]\n# systemd=true\n", False),
+        ("[user]\ndefault=dev\n", False),
+        ("", False),
+    ],
+)
+def test_a_pending_systemd_setting_is_only_reported_when_it_is_set(conf, claimed):
+    runner = healthy_machine(systemd=False).out("cat /etc/wsl.conf", conf)
+    checks = diagnose.run_checks(runner, resolve(), DOCKER)
+    assert ("wsl.conf changes applied" in names(checks)) is claimed
+
+
 def test_missing_group_membership_explains_the_restart():
     runner = healthy_machine(in_group=False)
     checks = diagnose.run_checks(runner, resolve(), DOCKER)

@@ -154,14 +154,16 @@ def down(
     Acts on the configured name only. The other commands adopt a similarly
     named distro, but here that would delete one nobody named.
     """
-    name = distro.find(runner, cfg)
+    names = distro.list_distros(runner)
+    name = distro.named(names, cfg.distro_name)
     if name is None:
-        log(f"no WSL distro matching {cfg.distro_name!r} is registered; nothing to do")
-        return 0
-    if name != cfg.distro_name:
+        near = distro.similar(names, cfg)
+        if near is None:
+            log(f"no WSL distro matching {cfg.distro_name!r} is registered; nothing to do")
+            return 0
         log(
-            f"no WSL distro named {cfg.distro_name!r} is registered. {name!r} is similar, but "
-            f"was left alone; to unregister it, run: bosun down --distro {name}"
+            f"no WSL distro named {cfg.distro_name!r} is registered. {near!r} is similar, but "
+            f"was left alone; to unregister it, run: bosun down --distro {near}"
         )
         return 1
 
@@ -260,7 +262,11 @@ def keepalive(
 ) -> int:
     """Turn the keep-alive on or off, report it, or run the supervisor."""
     keeper = keepalive_mod.KeepAlive(runner, log)
-    name = distro_name or distro.find(runner, cfg)
+    # With a name, neither of these needs a listing. The logon item runs before
+    # WSL may be able to give one, and retries by itself; "off" has to work for
+    # a distro that is gone too, or its logon item could not be removed.
+    given = distro_name if action in ("supervise", "off") else None
+    name = given or distro.find(runner, cfg)
 
     if action == "supervise":
         if name is None:

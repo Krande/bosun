@@ -34,9 +34,9 @@ DEFAULTS: dict[str, Any] = {
         # The distro bosun installs and targets. Any WSL distro name works;
         # the apt-based install path assumes a Debian derivative.
         "name": "Ubuntu-26.04",
-        # Substring used to adopt an already-installed distro when "name" is
-        # absent — so an existing Ubuntu-22.04 is reused rather than a second
-        # distro being installed alongside it.
+        # Substring used to adopt an already-installed distro when the default
+        # "name" is absent — so an existing Ubuntu-22.04 is reused rather than a
+        # second distro being installed alongside it. Any other name is exact.
         "match": "ubuntu",
         # Linux username inside the distro. Empty means: reuse the distro's
         # existing default user, else prompt. Never hardcode a person here.
@@ -323,6 +323,8 @@ class Config:
     tls: dict[str, Any] = field(default_factory=dict)
     apt: dict[str, Any] = field(default_factory=dict)
     vhdx: dict[str, Any] = field(default_factory=dict)
+    # Somebody chose the distro's name, so no other distro will do.
+    distro_chosen: bool = False
 
     # ── the handful of values read often enough to deserve an accessor ──
     @property
@@ -415,6 +417,17 @@ def validate(data: dict) -> None:
         get_provider(provider)
 
 
+def _distro_chosen(name: str, overrides: dict | None, env: dict[str, str] | None) -> bool:
+    """True unless ``name`` is only the built-in default.
+
+    A bosun.toml that repeats the default does not choose it: the shipped
+    example has that line. A flag or an env var always does.
+    """
+    env = os.environ if env is None else env
+    given = (overrides or {}).get("distro", {}).get("name") or env.get("BOSUN_DISTRO")
+    return bool(given) or name.lower() != DEFAULTS["distro"]["name"].lower()
+
+
 def resolve(
     path: str | None = None,
     overrides: dict | None = None,
@@ -435,4 +448,5 @@ def resolve(
         tls=data["tls"],
         apt=data["apt"],
         vhdx=data["vhdx"],
+        distro_chosen=_distro_chosen(str(data["distro"]["name"]), overrides, env),
     )

@@ -105,3 +105,24 @@ def logon_registry(monkeypatch):
             return self.values.pop(name, None) is not None
 
     monkeypatch.setattr("bosun.keepalive.WindowsRunKey", InMemoryRunKey)
+
+
+@pytest.fixture(autouse=True)
+def registered_distros(monkeypatch):
+    """Pin the registry's count of WSL distros, which decides what no names means.
+
+    None by default, so an empty listing is a machine without a distro. A test
+    whose machine has one that wsl.exe fails to list calls this with a number,
+    or with the exception that reading the registry raises.
+    """
+
+    def pin(count: int | Exception) -> None:
+        def answer() -> int:
+            if isinstance(count, Exception):
+                raise count
+            return count
+
+        monkeypatch.setattr("bosun.distro.registered_count", answer)
+
+    pin(0)
+    return pin
