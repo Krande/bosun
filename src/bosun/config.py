@@ -57,8 +57,8 @@ DEFAULTS: dict[str, Any] = {
         # "unix" — unix socket only; nothing exposed to Windows
         "expose": "tcp",
         "host": "127.0.0.1",
-        # "tcp" has no authentication, so a host other than loopback is refused
-        # in that mode unless this is set.
+        # "tcp" has no authentication, so `bosun up` refuses a host other than
+        # loopback in that mode unless this is set.
         "allow_insecure_host": False,
         "port": 2375,
         "tls_port": 2376,

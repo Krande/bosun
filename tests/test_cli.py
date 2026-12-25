@@ -11,6 +11,7 @@ import pytest
 from bosun import cli
 from bosun.config import user_config_file
 from bosun.keepalive import log_path
+from fakes import healthy_machine
 
 
 def parse(argv):
@@ -201,9 +202,89 @@ def refused_host(monkeypatch):
     monkeypatch.setenv("BOSUN_HOST", "0.0.0.0")
 
 
-def test_up_refuses_an_unauthenticated_host(refused_host, capsys):
-    assert cli.main(["up"]) == 2
-    assert "allow_insecure_host" in capsys.readouterr().err
+EVERY_COMMAND = [
+    ["up"],
+    ["up", "--dry-run"],
+    ["status"],
+    ["repair"],
+    ["shrink", "--clean-only"],
+    ["shrink"],
+    ["down", "--yes"],
+    ["keepalive"],
+    ["keepalive", "on"],
+    ["keepalive", "off"],
+    ["keepalive", "--supervise", "--distro", "Ubuntu-26.04"],
+    ["keepalive", "--supervise"],
+    ["kube"],
+    ["kube", "setup"],
+    ["kube", "setup", "--provider", "azure"],
+    ["config"],
+]
+
+
+def test_every_command_is_listed():
+    [sub] = [a for a in cli.build_parser()._actions if a.dest == "command"]
+    assert {argv[0] for argv in EVERY_COMMAND} == set(sub.choices)
+
+
+def machine_with_host(monkeypatch, host):
+    """A provisioned machine, then BOSUN_HOST: its daemon.json has the default host."""
+    runner = healthy_machine("Ubuntu-26.04")
+    runner.out("diskpart", "DiskPart successfully compacted the virtual disk file.")
+    monkeypatch.setattr("bosun.cli.SubprocessRunner", lambda **_k: runner)
+    monkeypatch.setenv("BOSUN_HOST", host)
+    return runner
+
+
+def exposes_the_engine(runner):
+    """Which of the two steps that expose it were run."""
+    steps = ("write /etc/docker/daemon.json", "systemctl restart docker")
+    return [step for step in steps if runner.ran(step)]
+
+
+@pytest.mark.parametrize("argv", EVERY_COMMAND, ids=" ".join)
+def test_only_up_refuses_an_unauthenticated_host(monkeypatch, capsys, tmp_path, argv):
+    """The real flows run, so this also pins that no other command exposes the engine."""
+    for var in ("HOME", "USERPROFILE", "LOCALAPPDATA"):
+        monkeypatch.setenv(var, str(tmp_path))
+    monkeypatch.setenv("BOSUN_VHDX", __file__)
+    runner = machine_with_host(monkeypatch, "0.0.0.0")
+    supervised = []
+    monkeypatch.setattr(
+        "bosun.keepalive.KeepAlive.supervise", lambda _self, name: supervised.append(name) or 0
+    )
+
+    rc = cli.main(argv)
+    err = capsys.readouterr().err
+
+    if argv[0] in ("up", "config"):
+        assert rc == 2
+        assert "allow_insecure_host" in err
+        assert runner.calls == []
+        return
+    assert rc in (0, 1)
+    assert err == ""
+    assert runner.calls or supervised
+    assert not log_path().exists()  # where --supervise reports a refused configuration
+    assert exposes_the_engine(runner) == []
+
+
+def test_up_with_the_opt_in_is_what_exposes_the_engine(monkeypatch, tmp_path):
+    """The counterpart: the assertion above does see it when it happens."""
+    for var in ("HOME", "USERPROFILE", "LOCALAPPDATA"):
+        monkeypatch.setenv(var, str(tmp_path))
+    runner = machine_with_host(monkeypatch, "0.0.0.0")
+    monkeypatch.setenv("BOSUN_ALLOW_INSECURE_HOST", "1")
+    assert cli.main(["up", "--no-prompt"]) == 0
+    assert len(exposes_the_engine(runner)) == 2
+
+
+@pytest.mark.parametrize(("opt_in", "warnings"), [("0", 1), ("1", 0)])
+def test_status_warns_about_a_refused_host_without_failing(monkeypatch, capsys, opt_in, warnings):
+    machine_with_host(monkeypatch, "0.0.0.0")
+    monkeypatch.setenv("BOSUN_ALLOW_INSECURE_HOST", opt_in)
+    assert cli.main(["status"]) == 0
+    assert capsys.readouterr().out.count("warning: tcp://0.0.0.0:2375") == warnings
 
 
 def test_up_warns_once_about_an_accepted_insecure_host(refused_host, monkeypatch, capsys):

@@ -22,7 +22,9 @@ BOSUN_INSTALL_CLI, BOSUN_KEEPALIVE, BOSUN_KUBERNETES, BOSUN_KUBE_PROVIDER,
 BOSUN_KUBE_CHANNEL, BOSUN_VHDX.
 
 expose = "tcp" has no authentication, so with it an [engine].host other than
-loopback is refused unless [engine].allow_insecure_host is true.
+loopback is refused by `up` unless [engine].allow_insecure_host is true. The
+other commands expose nothing and still work; `config` reports the refusal, and
+`status` shows a warning.
 """
 
 from __future__ import annotations
@@ -200,8 +202,9 @@ def main(argv: list[str] | None = None) -> int:
             _overrides(args),
             port=getattr(args, "port", None),
             problems=problems,
-            # Removing a distro exposes nothing, so `down` works regardless.
-            check_exposure=args.command != "down",
+            # Only `up` writes the host to daemon.json, so only `up` refuses one
+            # that publishes the engine; `config` reports what `up` would refuse.
+            check_exposure=args.command in ("up", "config"),
         )
     except (ConfigError, UnsupportedEngine, UnsupportedProvider) as exc:
         if not (args.command == "keepalive" and args.supervise and args.distro):

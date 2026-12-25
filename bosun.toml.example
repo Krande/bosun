@@ -52,9 +52,10 @@ expose = "tcp"
 # and the client context uses 127.0.0.1.
 host = "127.0.0.1"
 
-# With expose = "tcp", any `host` other than 127.0.0.0/8, ::1 or "localhost" is
-# an error, because it gives root in the distro to anyone on that network. Set
-# this to true to do it anyway. "tls" does not need it.
+# With expose = "tcp", `bosun up` refuses any `host` other than 127.0.0.0/8, ::1
+# or "localhost", because it gives root in the distro to anyone on that network.
+# Set this to true to do it anyway. "tls" does not need it. Other commands work
+# either way.
 allow_insecure_host = false
 
 port = 2375

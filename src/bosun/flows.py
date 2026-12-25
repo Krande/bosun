@@ -192,6 +192,12 @@ def status(runner: Runner, cfg: Config, log: Logger) -> int:
     checks = diagnose.run_checks(runner, cfg, spec)
     log(diagnose.render(checks))
     log("")
+    # Not a check: it is about the configuration, and must not fail the run.
+    if cfg.insecure_host and not cfg.engine["allow_insecure_host"]:
+        log(
+            f"warning: {cfg.listen_url} is configured without authentication and is not "
+            "loopback; 'bosun up' refuses it (see [engine].allow_insecure_host)"
+        )
 
     if diagnose.healthy(checks):
         log("All required checks passed.")

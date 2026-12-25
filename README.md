@@ -327,11 +327,13 @@ machine usually wants. Use `tls` on a shared or untrusted host, or any time you
 move `host` off `127.0.0.1` — binding elsewhere without TLS publishes root in
 the distro to that network.
 
-So bosun refuses `tcp` when `[engine].host` is not loopback (`127.0.0.0/8`,
+So `bosun up` refuses `tcp` when `[engine].host` is not loopback (`127.0.0.0/8`,
 `::1` or `localhost`; any other name counts as not loopback). To do it anyway,
 set `allow_insecure_host = true` in `[engine]`, or `BOSUN_ALLOW_INSECURE_HOST=1`;
-`bosun up` then logs a warning. `bosun config` still prints the settings with a
-refused host, and `bosun down` still works. `tls` and `unix` are never refused.
+`bosun up` then logs a warning. Only `up` refuses, because only `up` exposes the
+engine: every other command still works with such a host. `bosun status` shows a
+warning, and `bosun config` prints the settings, reports the refusal and exits
+with 2. `tls` and `unix` are never refused.
 
 With `host = "0.0.0.0"` or `"::"` the engine listens on every interface, and the
 client context and the status checks use `127.0.0.1`. For any other host in
