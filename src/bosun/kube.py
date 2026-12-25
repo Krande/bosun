@@ -70,16 +70,31 @@ _CONTEXT_MARKER = "bosun-kube-context"
 #
 # kubectl's stdin is /dev/null because bash reads this very script from stdin,
 # and so that an exec credential plugin sees no terminal to prompt on.
-# --request-timeout does not stop a plugin that waits for a login; timeout(1)
-# does, and it signals the plugin too, since both are in its process group. KILL
-# at once: after a TERM that kubectl obeys and its plugin ignores, timeout is
-# done and the plugin lives on.
+# --request-timeout does not stop a plugin that waits for a login, so `bounded`
+# does. Not timeout(1): some implementations kill only their direct child, and
+# the plugin is a grandchild that would live on and hold the output open.
+#
+# `set -m` gives the command and the watchdog a process group each, so either
+# can be killed with everything it started. The command's group is killed after
+# a quick answer too, for whatever kubectl may have left running in it.
 SERVER_VERSION_SCRIPT = f"""\
 command -v kubectl >/dev/null || exit 0
-context=$(timeout -s KILL 5 kubectl config current-context 2>/dev/null </dev/null)
+bounded() (
+  exec 2>/dev/null </dev/null
+  limit=$1; shift
+  set -m
+  "$@" &
+  command=$!
+  (sleep "$limit"; kill -KILL -- "-$command") >/dev/null &
+  watchdog=$!
+  wait "$command"; status=$?
+  kill -KILL -- "-$watchdog" "-$command"
+  exit "$status"
+)
+context=$(bounded 5 kubectl config current-context)
 [ -n "$context" ] || exit 0
 echo {_CONTEXT_MARKER}
-timeout -s KILL 20 kubectl version -o json --request-timeout=10s 2>/dev/null </dev/null
+bounded 20 kubectl version -o json --request-timeout=10s
 """
 # Longer than everything the script itself allows for.
 SERVER_VERSION_TIMEOUT = 40
@@ -211,7 +226,8 @@ class Kubectl:
             SERVER_VERSION_SCRIPT, user=user, timeout=SERVER_VERSION_TIMEOUT, read_only=True
         )
         _, context, answer = res.stdout.partition(f"{_CONTEXT_MARKER}\n")
-        if not context:
+        # A call that timed out may have lost its output, marker included.
+        if not context and not res.timed_out:
             return None
         version = parse_server_version(answer)
         if version is None:

@@ -8,11 +8,13 @@ and that no cloud is named outside providers.py.
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import pathlib
 import shutil
 import subprocess
+import time
 import tomllib
 
 import pytest
@@ -322,8 +324,8 @@ def test_a_malformed_channel_is_refused_before_anything_is_written(channel, inst
 # ── the scripts, in a real bash ────────────────────────────────────────────
 
 real_bash = pytest.mark.skipif(
-    os.name == "nt" or not (shutil.which("bash") and shutil.which("timeout")),
-    reason="needs bash and coreutils timeout",
+    os.name == "nt" or not shutil.which("bash"),
+    reason="needs bash",
 )
 
 
@@ -357,11 +359,34 @@ class LocalBash:
         return Result(proc.returncode, proc.stdout, proc.stderr)
 
 
+def processes_of(home):
+    """Running processes started with this HOME. Empty where there is no /proc."""
+    found = []
+    for environ in pathlib.Path("/proc").glob("[0-9]*/environ"):
+        with contextlib.suppress(OSError):
+            if f"HOME={home}".encode() in environ.read_bytes().split(b"\0"):
+                found.append(environ.parent.name)
+    return found
+
+
 def ask_server(tmp_path, stub):
+    """Ask through a stub kubectl, and check that no process outlives the call."""
     logs: list[str] = []
-    runner = LocalBash(tmp_path / "home", kubectl=stub)
+    home = tmp_path / "home"
+    runner = LocalBash(home, kubectl=stub)
     version = Kubectl(Wsl(runner, "Ubuntu-24.04"), cfg(), logs.append).server_version("dev")
+    # A killed process may take a moment to go.
+    deadline = time.monotonic() + 2
+    while (left := processes_of(home)) and time.monotonic() < deadline:
+        time.sleep(0.01)
+    assert left == []
     return version, logs
+
+
+def shorten_limit(monkeypatch):
+    script = kube.SERVER_VERSION_SCRIPT.replace("bounded 20 ", "bounded 0.3 ")
+    assert script != kube.SERVER_VERSION_SCRIPT
+    monkeypatch.setattr(kube, "SERVER_VERSION_SCRIPT", script)
 
 
 CONTEXT = 'if [ "$1" = config ]; then echo ctx; exit 0; fi\n'
@@ -389,13 +414,35 @@ def test_script_reports_an_unreachable_server_once(tmp_path):
 
 @real_bash
 def test_script_ends_a_credential_plugin_that_waits_for_a_login(tmp_path, monkeypatch):
-    script = kube.SERVER_VERSION_SCRIPT.replace("KILL 20 ", "KILL 0.3 ")
-    assert script != kube.SERVER_VERSION_SCRIPT
-    monkeypatch.setattr(kube, "SERVER_VERSION_SCRIPT", script)
+    shorten_limit(monkeypatch)
     # The child ignores TERM, as a plugin blocked in a login might.
     version, logs = ask_server(tmp_path, f"{CONTEXT}(trap '' TERM; sleep 60; sleep 60)")
     assert version is None
     assert len(logs) == 1
+
+
+@real_bash
+def test_script_does_not_wait_for_what_a_finished_kubectl_left_running(tmp_path):
+    # With the real limits: waiting for either of them would exceed LocalBash's.
+    answer = json.dumps({"serverVersion": {"gitVersion": "v1.30.5"}})
+    assert ask_server(tmp_path, f"{CONTEXT}sleep 60 &\necho '{answer}'") == ("v1.30.5", [])
+
+
+@real_bash
+def test_script_ends_a_kubectl_that_was_stopped(tmp_path, monkeypatch):
+    shorten_limit(monkeypatch)
+    # What the terminal does to a background process group that reads from it.
+    version, logs = ask_server(tmp_path, f"{CONTEXT}kill -STOP 0; sleep 60")
+    assert version is None
+    assert len(logs) == 1
+
+
+def test_a_timed_out_call_without_output_is_reported():
+    runner = FakeRunner().on("--request-timeout", Result(124, "", "timed out", True))
+    logs: list[str] = []
+    assert Kubectl(Wsl(runner, "Ubuntu-24.04"), cfg(), logs.append).server_version("dev") is None
+    assert len(logs) == 1
+    assert "did not report a version" in logs[0]
 
 
 def add_source(tmp_path, monkeypatch, which, **stubs):
