@@ -138,6 +138,10 @@ class Result:
 
     timed_out: bool = False
 
+    # stdout before decode_output guessed its encoding, for callers that need the
+    # exact content of a file. None when the runner has no bytes to give.
+    raw_stdout: bytes | None = field(default=None, repr=False, compare=False)
+
     @property
     def ok(self) -> bool:
 
@@ -318,6 +322,7 @@ class SubprocessRunner:
             proc.returncode,
             decode_output(out),
             decode_output(err),
+            raw_stdout=out,
         )
 
     def spawn(self, cmd: Sequence[str]) -> bool:
@@ -770,11 +775,19 @@ class Wsl:
         real content. Raises BosunError unless the file was read, or the distro
         confirmed that there is none.
         """
+        return decode_output(self.read_existing_bytes(path, timeout=timeout))
+
+    def read_existing_bytes(self, path: str, *, timeout: int = 30) -> bytes:
+        """:meth:`read_existing_file` without the decoding.
+
+        For a file whose encoding matters: decode_output is made for messages,
+        so it guesses, and never reports that the bytes are not valid text.
+        """
         res = self.runner.run(
             [*self._base("root"), "--", "cat", path], timeout=timeout, read_only=True
         )
         if res.ok:
-            return res.stdout
+            return res.stdout.encode("utf-8") if res.raw_stdout is None else res.raw_stdout
 
         # cat exits 1 for every failure and its message is localised, so ask
         # separately. -L because -e is false for a dangling symlink.
@@ -786,7 +799,7 @@ class Wsl:
             read_only=True,
         )
         if probe.returncode == MISSING_FILE and not probe.timed_out:
-            return ""
+            return b""
         # Not stdout: that may hold part of the file.
         detail = res.stderr.strip() or f"exit code {res.returncode}"
         raise BosunError(f"could not read {path} in the distro, so it was left as is: {detail}")

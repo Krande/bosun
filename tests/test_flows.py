@@ -52,6 +52,18 @@ def test_up_is_idempotent_on_a_provisioned_machine():
     assert not runner.ran("apt-get")
 
 
+def test_up_stops_at_a_broken_daemon_json_before_writing_anything():
+    """Even where earlier steps have work to do: wsl.conf, and a WSL restart."""
+    runner = healthy_machine(in_group=False)
+    runner.out("cat /etc/wsl.conf", "")
+    runner.out("cat /etc/docker/daemon.json", '{"debug": true,}')
+    with pytest.raises(BosunError, match=r"/etc/docker/daemon\.json.*line 1 column"):
+        flows.up(runner, resolve(), lambda _: None, prompt=False)
+    assert not runner.ran("write ")
+    assert not runner.ran("usermod")
+    assert not runner.ran("wsl.exe --shutdown")
+
+
 def test_up_restarts_wsl_when_group_membership_changes():
     """Group membership is only read at login, so the restart is mandatory."""
     runner = healthy_machine(in_group=False)

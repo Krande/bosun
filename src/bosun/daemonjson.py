@@ -11,19 +11,29 @@ Two reasons this is its own module rather than inline in the provisioning flow:
    ``registry-mirrors``, ``insecure-registries``, ``data-root``, proxy settings —
    and a tool that clobbers them to set two of its own is a tool you stop
    trusting. bosun owns only the keys it manages and passes the rest through.
+   A file it cannot read in full is therefore an error, never an empty one.
 """
 
 from __future__ import annotations
 
+import codecs
 import json
 from typing import Any
 
 from .config import Config
 from .engines import EngineSpec
+from .exec import BosunError
 
 # The keys bosun manages. Anything else found in a live daemon.json is preserved
 # verbatim; these are the only ones it will overwrite or remove.
 MANAGED_KEYS = ("hosts", "tlsverify", "tlscacert", "tlscert", "tlskey")
+
+# The byte order marks Docker accepts; without one the file has to be UTF-8.
+BYTE_ORDER_MARKS = (
+    (codecs.BOM_UTF8, "utf-8"),
+    (codecs.BOM_UTF16_LE, "utf-16-le"),
+    (codecs.BOM_UTF16_BE, "utf-16-be"),
+)
 
 
 def desired(cfg: Config, spec: EngineSpec) -> dict[str, Any]:
@@ -50,20 +60,69 @@ def desired(cfg: Config, spec: EngineSpec) -> dict[str, Any]:
     return {"hosts": [unix, f"tcp://{cfg.engine['host']}:{cfg.port}"]}
 
 
-def parse(raw: str) -> dict[str, Any]:
-    """Parse a live daemon.json, treating malformed content as empty.
+def parse(raw: str | bytes, path: str = "daemon.json") -> dict[str, Any]:
+    """Parse a live daemon.json. Raises BosunError when it cannot be read in full.
 
-    A daemon.json that does not parse is already preventing the engine from
-    starting, so bosun replaces it rather than refusing to proceed.
+    Accepts what Docker accepts: a UTF-8 or UTF-16 byte order mark, duplicate
+    keys, and an empty file or ``null`` as "no settings". Anything else is
+    refused, because the caller writes the result back and would drop every
+    setting that was not understood.
     """
-    raw = (raw or "").strip()
-    if not raw:
+    data = raw.encode("utf-8") if isinstance(raw, str) else raw
+    encoding = "utf-8"
+    for mark, marked in BYTE_ORDER_MARKS:
+        if data.startswith(mark):
+            data, encoding = data[len(mark) :], marked
+            break
+
+    try:
+        text = data.decode(encoding)
+    except UnicodeDecodeError as exc:
+        before = data[: exc.start].decode(encoding)
+        where = json.JSONDecodeError(f"not valid {encoding.upper()} text", before, len(before))
+        raise _invalid(path, str(where)) from exc
+
+    # Trimmed first because Docker does, and of more than JSON's own whitespace.
+    body = text.strip()
+    if not body:
         return {}
     try:
-        loaded = json.loads(raw)
-    except json.JSONDecodeError:
+        loaded = json.loads(
+            body, parse_constant=_reject_constant, object_pairs_hook=_join_duplicates
+        )
+    except json.JSONDecodeError as exc:
+        # Located in the file as it is, not in the trimmed text.
+        start = len(text) - len(text.lstrip())
+        raise _invalid(path, str(json.JSONDecodeError(exc.msg, text, start + exc.pos))) from exc
+    except ValueError as exc:
+        raise _invalid(path, str(exc)) from exc
+    if loaded is None:
         return {}
-    return loaded if isinstance(loaded, dict) else {}
+    if not isinstance(loaded, dict):
+        raise _invalid(path, "the top level is not a JSON object ({...})")
+    return loaded
+
+
+def _join_duplicates(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    """Resolve duplicate keys as Docker does: objects are merged, else the last counts."""
+    out: dict[str, Any] = {}
+    for key, value in pairs:
+        if isinstance(value, dict) and isinstance(out.get(key), dict):
+            value = {**out[key], **value}
+        out[key] = value
+    return out
+
+
+def _reject_constant(name: str) -> None:
+    """Refuse NaN and Infinity, which Python reads but JSON does not have."""
+    raise ValueError(f"{name} is not a JSON value")
+
+
+def _invalid(path: str, reason: str) -> BosunError:
+    return BosunError(
+        f"{path} cannot be parsed: {reason}. bosun left the file as it is; correct it, "
+        "or move it away if its settings are not needed, then run 'bosun up' again"
+    )
 
 
 def merge(current: dict[str, Any], want: dict[str, Any]) -> dict[str, Any]:
@@ -78,15 +137,15 @@ def merge(current: dict[str, Any], want: dict[str, Any]) -> dict[str, Any]:
     return out
 
 
-def needs_update(current_raw: str, cfg: Config, spec: EngineSpec) -> bool:
+def needs_update(current_raw: str | bytes, cfg: Config, spec: EngineSpec) -> bool:
     """True when the live file does not already express the desired state."""
-    current = parse(current_raw)
+    current = parse(current_raw, spec.daemon_json)
     return merge(current, desired(cfg, spec)) != current
 
 
-def render(current_raw: str, cfg: Config, spec: EngineSpec) -> str:
+def render(current_raw: str | bytes, cfg: Config, spec: EngineSpec) -> str:
     """The full JSON document to write."""
-    merged = merge(parse(current_raw), desired(cfg, spec))
+    merged = merge(parse(current_raw, spec.daemon_json), desired(cfg, spec))
     return json.dumps(merged, indent=2, sort_keys=True) + "\n"
 
 
