@@ -170,12 +170,23 @@ A WSL virtual disk grows to fit what you put in it and never shrinks back.
 Delete a hundred gigabytes of image layers and the filesystem inside reports the
 space as free while `ext4.vhdx` stays exactly as large as it ever got.
 
-`bosun shrink` frees space inside the distro first (`apt-get clean`, an image
-prune, then `fstrim`) and only then compacts the image. Order matters:
-compaction reclaims only blocks the filesystem has already released.
+`bosun shrink` frees space inside the distro first, runs `fstrim`, and only then
+compacts the disk image. Order matters: compaction reclaims only blocks the
+filesystem has already released. What it removes inside the distro:
+
+| | Removed |
+| --- | --- |
+| always | the apt package cache and packages apt no longer needs (`apt-get clean`, `apt-get autoremove`) |
+| by default | dangling images (untagged, used by no container) and dangling build cache (`docker image prune -f`, `docker builder prune -f`) |
+| with `--prune-all` | **all stopped containers**, **all images no container uses** (tagged ones too), unused networks and all unused build cache (`docker system prune -af`) |
+
+Without `--prune-all` it never removes a container, a network or a tagged image.
+Volumes are kept either way. A prune that fails is reported as a warning and the
+shrink goes on.
 
 Compaction needs an **elevated prompt** — `diskpart` can't attach the disk
-otherwise. `--clean-only` does just the in-distro half and needs no elevation.
+otherwise. `--clean-only` does just the in-distro half, with or without
+`--prune-all`, and needs no elevation.
 
 ### `bosun kube`
 
@@ -238,8 +249,19 @@ Two things it handles that are easy to get wrong:
 - **Version skew.** kubectl supports one minor either side of the API server,
   and managed offerings deliberately trail upstream stable — so a fresh install
   from the stable channel is out of skew against a real cluster more often than
-  not. bosun re-points the repository at the cluster's own minor once a cluster
-  is known.
+  not. When your Linux user has a kubeconfig with a current context, `kube
+  setup` (and `up` with kubernetes enabled) asks that cluster for its version,
+  and if kubectl is more than one minor away it switches the repository and
+  kubectl to the cluster's own minor, downgrading kubectl if needed. So re-run
+  `bosun kube setup` after fetching a kubeconfig. A cluster that does not answer
+  within about 20 seconds, or wants an interactive login, is skipped with a note.
+
+To choose the version yourself, set `channel = "v1.31"` under `[kubernetes]`.
+Setup switches an installed kubectl when the channel changes, and an explicit
+channel wins over the cluster's version: bosun then only warns about the skew. A
+kubectl package on hold (`apt-mark hold`) is never changed. When an installed
+kubectl cannot be switched, because of a hold or because apt fails, setup warns,
+keeps the version you have and tries again on the next run.
 
 Installs run as root, then the credential directories are handed back to your
 Linux user. A root-owned `~/.kube/config` is invisible from the shell you type
@@ -345,6 +367,15 @@ certificate and a client certificate inside the distro, then exports only the
 client half to `%USERPROFILE%\.docker`. The CA key and server key never leave
 the distro. Subjects come from `[tls]`, and the defaults name no person,
 organisation or country.
+
+`bosun up` reuses the certificates while they are good. It signs new ones with
+the same CA, and restarts the engine once to load them, when they expire within
+30 days, do not match their keys or the CA, or when `host` or the names in
+`[tls]` changed. A specific `host` is added to the server certificate's names
+for you. A new CA is made only when the old one is expiring or unusable.
+
+If the export directory already holds the `ca.pem`, `cert.pem` or `key.pem` of
+another CA, they are kept beside the new ones as `ca.pem.bosun.bak.1` and so on.
 
 ## Privileges
 

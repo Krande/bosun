@@ -15,7 +15,7 @@ from . import client, diagnose, distro, engines, providers, provision, recovery,
 from . import keepalive as keepalive_mod
 from . import kube as kube_mod
 from .config import Config
-from .exec import BosunError, Runner, Wsl
+from .exec import BosunError, Runner, Wsl, is_dry_run
 
 Logger = Callable[[str], None]
 Confirm = Callable[[str], bool]
@@ -47,7 +47,7 @@ def up(
     # starts, so on a WSL that has it, it is written here to share the restart.
     keeper = keepalive_mod.KeepAlive(runner, log, home=home)
     keep = cfg.keepalive.get("enabled", True)
-    idle_changed = keep and keeper.uses_setting and keepalive_mod.write_idle_setting(log, home)
+    idle_changed = keep and keeper.uses_setting and keeper.write_setting()
 
     # wsl.conf governs systemd and the default user, and only takes effect on a
     # cold start — so it is written before anything depends on it.
@@ -65,14 +65,22 @@ def up(
     provision.ensure_engine(wsl, cfg, spec, log)
 
     cert_dir: pathlib.Path | None = None
+    certs_changed = False
     if cfg.tls_enabled:
         provision.apt_install(wsl, cfg, ["openssl"], log)
-        tls.generate(wsl, cfg, log)
+        certs_changed = tls.generate(wsl, cfg, log)
         cert_dir = tls.export_to_windows(wsl, cfg, spec, log, home)
 
     daemon_changed = provision.configure_daemon(wsl, cfg, spec, log)
-    if daemon_changed or not provision.wait_for_engine(wsl, spec, log, attempts=1, delay=0):
+    # The daemon reads its certificate only when it starts.
+    if (
+        daemon_changed
+        or certs_changed
+        or not provision.wait_for_engine(wsl, spec, log, attempts=1, delay=0)
+    ):
         provision.restart_engine(wsl, spec, log)
+        if certs_changed:
+            tls.mark_loaded(wsl, cfg, log)
 
     # Group membership is only read at login, so a change here means the distro
     # has to be restarted before the user can reach the socket without root.
@@ -112,11 +120,13 @@ def up(
         # Older WSL only: dbus-launch is the one command that both satisfies
         # WSL's idle accounting and returns immediately; a minimal image may
         # not ship it.
-        if not keeper.uses_setting and not wsl.ok(
+        needs_dbus = not keeper.uses_setting and not wsl.ok(
             "command -v dbus-launch", user="root", timeout=20
-        ):
+        )
+        if needs_dbus:
             provision.apt_install(wsl, cfg, [keepalive_mod.KEEPALIVE_PACKAGE], log, check=False)
-        keeper.enable(wsl, name)
+        # A dry run only showed that install, so looking again would not find it.
+        keeper.enable(wsl, name, assume_dbus=needs_dbus and is_dry_run(runner))
 
     _summarise(cfg, spec, name, log)
     return 0
@@ -216,6 +226,7 @@ def shrink(
     log: Logger,
     *,
     clean_only: bool = False,
+    prune_all: bool = False,
     vhdx_path: str | None = None,
 ) -> int:
     """Reclaim disk space from the distro's virtual disk."""
@@ -227,7 +238,7 @@ def shrink(
     wsl = Wsl(runner, name)
     provision_ok = distro.is_launchable(runner, name)
     if provision_ok:
-        vhdx.reclaim_inside(wsl, spec, log)
+        vhdx.reclaim_inside(wsl, spec, log, prune_all=prune_all)
     else:
         log(f"{name} will not start; skipping the in-distro cleanup")
 
@@ -295,10 +306,26 @@ def _install_kube(wsl: Wsl, cfg: Config, log: Logger, user: str) -> None:
     kubectl.ensure_installed(provision.apt_install, provision.apt_update)
 
     name = str(cfg.kubernetes.get("provider") or "").strip()
-    if not name:
-        return
+    provider = providers.get(name) if name else None
+    if provider is not None:
+        _install_provider(wsl, cfg, provider, log, user)
 
-    provider = providers.get(name)
+    # After the provider: reaching the cluster can take its credential plugin,
+    # and a kubeconfig the user can read.
+    kubectl.align_to_server(
+        kubectl.server_version(user), provision.apt_install, provision.apt_update
+    )
+
+    if provider is not None and provider.next_steps:
+        log(f"next, inside the distro as {user}:")
+        for step in provider.next_steps:
+            log(f"  {step}")
+
+
+def _install_provider(
+    wsl: Wsl, cfg: Config, provider: providers.Provider, log: Logger, user: str
+) -> None:
+    """Install a provider's CLI and extra tools."""
     tools = kube_mod.ProviderTools(wsl, cfg, provider, log)
     tools.ensure_installed(provision.apt_install, provision.apt_update)
 
@@ -312,11 +339,6 @@ def _install_kube(wsl: Wsl, cfg: Config, log: Logger, user: str) -> None:
     # Last: everything above ran as root, and a root-owned kubeconfig is
     # invisible from the user's own shell.
     tools.fix_credential_ownership(user)
-
-    if provider.next_steps:
-        log(f"next, inside the distro as {user}:")
-        for step in provider.next_steps:
-            log(f"  {step}")
 
 
 def kube(runner: Runner, cfg: Config, log: Logger, action: str) -> int:
