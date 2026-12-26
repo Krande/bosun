@@ -83,7 +83,8 @@ cert_days = 1825
 
 # Subject alternative names on the server certificate. Modern TLS clients
 # ignore the CN, so a name missing from here will fail the handshake — add any
-# extra hostname or address you plan to reach the daemon by.
+# extra hostname or address you plan to reach the daemon by. A specific
+# [engine].host is added for you.
 san_dns = ["localhost"]
 san_ip = ["127.0.0.1"]
 
