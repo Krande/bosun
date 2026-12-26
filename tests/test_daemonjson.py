@@ -38,6 +38,16 @@ def test_tls_binds_to_the_configured_host_not_everything():
     assert not any("0.0.0.0" in h for h in want["hosts"])
 
 
+def test_a_wildcard_bind_is_written_as_configured():
+    """Clients connect to loopback, but the daemon still has to bind the wildcard."""
+    want = daemonjson.desired(cfg(expose="tls", host="0.0.0.0"), DOCKER)
+    assert "tcp://0.0.0.0:2376" in want["hosts"]
+
+
+def test_ipv6_hosts_are_bracketed():
+    assert "tcp://[::1]:2375" in daemonjson.desired(cfg(host="::1"), DOCKER)["hosts"]
+
+
 def test_merge_preserves_unmanaged_keys():
     current = {
         "registry-mirrors": ["https://mirror.example"],
