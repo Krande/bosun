@@ -232,8 +232,8 @@ def ensure_engine(wsl: Wsl, cfg: Config, spec: EngineSpec, log: Callable[[str], 
 
     The distro packages need no third-party repo and are usually sufficient, so
     they are tried first; the vendor repo is a fallback rather than the default.
-    Both paths end at the same verification, and a failed first attempt is not
-    an error — only a failed second one is.
+    A first attempt that installs nothing is not an error, but one that leaves
+    only the command or only the service is.
 
     The fallback purges the distro packages, so it is only for a distro that has
     no engine: none at the start of the run, and neither the command nor the
@@ -260,11 +260,20 @@ def ensure_engine(wsl: Wsl, cfg: Config, spec: EngineSpec, log: Callable[[str], 
 
     if had_engine or any(found.values()):
         missing = " and ".join(what for what, there in found.items() if not there)
-        raise BosunError(
-            f"{spec.name} is only partly installed in the distro (missing: {missing}), and the "
-            "distro packages did not complete it. bosun does not replace an engine that is "
-            "already there: complete or remove it in the distro, then re-run bosun up."
+        # No advice to remove it: that leaves a mask, which counts as a service.
+        message = (
+            f"{spec.name} is incomplete in the distro (missing: {missing}), and installing the "
+            "distro packages did not fix that.\n"
+            "bosun does not replace an engine that is already there. In the distro, reinstall "
+            "the package it came from, then re-run bosun up."
         )
+        if spec.purge_deletes_data:
+            message += (
+                f" For example:\n\n    sudo apt-get install --reinstall {spec.purge_deletes_data}"
+                f"\n\nDo not purge {spec.purge_deletes_data}: that deletes all images, containers "
+                "and volumes."
+            )
+        raise BosunError(message)
 
     if spec.upstream_repo is None:
         raise BosunError(

@@ -366,7 +366,7 @@ def test_an_engine_probe_without_an_answer_stops_the_run(probe, answer):
     assert all(runner.read_flags), "something was changed"
 
 
-def ensure_engine(before, after):
+def ensure_engine(before, after, spec=DOCKER):
     """Run ensure_engine; each pair is (engine, unit) around the package install."""
     runner = FakeRunner()
 
@@ -377,9 +377,9 @@ def ensure_engine(before, after):
 
         return reply
 
-    runner.on("command -v docker", answer(0)).on("list-unit-files", answer(1))
+    runner.on(f"command -v {spec.name}", answer(0)).on("list-unit-files", answer(1))
     try:
-        provision.ensure_engine(Wsl(runner, "Ubuntu-24.04"), resolve(), DOCKER, lambda _: None)
+        provision.ensure_engine(Wsl(runner, "Ubuntu-24.04"), resolve(), spec, lambda _: None)
     except BosunError as exc:
         return runner, str(exc)
     return runner, ""
@@ -399,6 +399,26 @@ def test_an_engine_that_was_found_is_never_purged(before, after, missing):
     assert missing in error
     assert not runner.ran("purge")
     assert not runner.ran("download.docker.com")
+
+
+@pytest.mark.parametrize("found", [(True, False), (False, True)])
+def test_an_incomplete_docker_is_to_be_reinstalled_and_not_purged(found):
+    """Purging docker.io deletes /var/lib/docker without asking."""
+    _, error = ensure_engine((False, False), found)
+    assert "sudo apt-get install --reinstall docker.io\n" in error
+    assert "Do not purge docker.io: that deletes all images, containers and volumes." in error
+    assert "remove" not in error
+
+
+@pytest.mark.parametrize("found", [(True, False), (False, True)])
+def test_an_engine_without_such_a_package_gets_no_docker_advice(found):
+    spec = dataclasses.replace(DOCKER, name="other", service="other", purge_deletes_data="")
+    runner, error = ensure_engine((False, False), found, spec)
+    assert "other is incomplete" in error
+    assert "reinstall the package it came from" in error
+    assert "docker" not in error
+    assert "purge" not in error
+    assert not runner.ran("purge")
 
 
 @pytest.mark.parametrize("answer", NO_ANSWER)

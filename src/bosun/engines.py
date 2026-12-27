@@ -62,6 +62,9 @@ class EngineSpec:
     cli_plugins: tuple[str, ...] = ()
     # Sub-commands checked by `bosun status` once the engine is up.
     verify: tuple[str, ...] = field(default_factory=tuple)
+    # The distro package that deletes the engine's images, containers and volumes
+    # when it is purged, if there is one.
+    purge_deletes_data: str = ""
     implemented: bool = True
 
     def daemon_dir(self) -> str:
@@ -111,6 +114,7 @@ DOCKER = EngineSpec(
     cli_plugins=("docker-buildx", "docker-compose"),
     exec_start="/usr/bin/dockerd --containerd=/run/containerd/containerd.sock",
     verify=("buildx version", "compose version"),
+    purge_deletes_data="docker.io",
 )
 
 # Registered but not wired up. Podman's rootless model means it needs a

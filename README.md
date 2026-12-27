@@ -134,8 +134,10 @@ instanceIdleTimeout=-1
 ```
 
 It is read when the WSL VM starts, so `bosun up` writes it before its own WSL
-restart. Measured with nothing else holding the distro: without the setting
-the instance was stopped within 40 seconds; with it, it was still running and
+restart. The file keeps its encoding (UTF-8, or UTF-16 little-endian with a
+byte order mark) and line endings, and one in any other encoding is refused.
+Measured with nothing else holding the distro: without the setting the
+instance was stopped within 40 seconds; with it, it was still running and
 serving the engine port after four minutes. On upgrade, bosun removes the
 older supervisor and logon item described below.
 
