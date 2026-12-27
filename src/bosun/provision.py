@@ -13,7 +13,7 @@ from collections.abc import Callable, Sequence
 from . import daemonjson
 from .config import Config
 from .engines import EngineSpec
-from .exec import BosunError, Wsl
+from .exec import BosunError, Wsl, is_dry_run
 
 # What apt and dpkg print when another process holds the lock.
 #
@@ -329,6 +329,8 @@ def stop_stray_daemons(wsl: Wsl, spec: EngineSpec, log: Callable[[str], None]) -
 
     log(f"stopping {spec.daemon} started outside systemd (pid {', '.join(pids)})")
     wsl.sh(f"kill {' '.join(pids)}", user="root", timeout=30)
+    if is_dry_run(wsl.runner):  # still running, so there is no exit to wait for
+        return True
 
     for _ in range(10):
         if not stray_daemons(wsl, spec):
@@ -343,8 +345,22 @@ def stop_stray_daemons(wsl: Wsl, spec: EngineSpec, log: Callable[[str], None]) -
     return True
 
 
+def _engine_error(wsl: Wsl, spec: EngineSpec, problem: str) -> BosunError:
+    """An error with the daemon's own journal, which says why; systemctl does not."""
+    journal = wsl.sh(
+        f"journalctl -u {spec.service} -n 30 --no-pager",
+        user="root",
+        timeout=60,
+        read_only=True,
+    )
+    return BosunError(f"{problem}\n\n--- last journal lines ---\n{journal.stdout.strip()}")
+
+
 def restart_engine(wsl: Wsl, spec: EngineSpec, log: Callable[[str], None]) -> None:
-    """Restart the engine and wait for its API to answer."""
+    """Restart the engine. Raises BosunError unless its API answers afterwards.
+
+    A dry run only prints the restart, so it does not wait for an answer.
+    """
     # Before systemd's daemon can bind, anything already holding the socket has
     # to let go — see stop_stray_daemons.
     stop_stray_daemons(wsl, spec, log)
@@ -353,24 +369,21 @@ def restart_engine(wsl: Wsl, spec: EngineSpec, log: Callable[[str], None]) -> No
     wsl.sh(f"systemctl enable {spec.service}", user="root", timeout=90)
     res = wsl.sh(f"systemctl restart {spec.service}", user="root", timeout=180)
     if not res.ok:
-        # The daemon's own journal says why; systemctl's exit code does not.
-        journal = wsl.sh(
-            f"journalctl -u {spec.service} -n 30 --no-pager",
-            user="root",
-            timeout=60,
-            read_only=True,
+        raise _engine_error(wsl, spec, f"{spec.service} failed to start:\n{res.stderr.strip()}")
+    if is_dry_run(wsl.runner):
+        return
+    start = time.monotonic()
+    if not wait_for_engine(wsl, spec, log):
+        waited = round(time.monotonic() - start)
+        raise _engine_error(
+            wsl, spec, f"{spec.name} is not responding: waited {waited}s for {spec.service}.service"
         )
-        raise BosunError(
-            f"{spec.service} failed to start:\n{res.stderr.strip()}\n\n"
-            f"--- last journal lines ---\n{journal.stdout.strip()}"
-        )
-    wait_for_engine(wsl, spec, log)
 
 
 def wait_for_engine(
     wsl: Wsl, spec: EngineSpec, log: Callable[[str], None], *, attempts: int = 20, delay: int = 3
 ) -> bool:
-    """Poll the engine's API until it answers.
+    """Poll the engine's API until it answers. Returns False when it never does.
 
     Probed as root: at this point the invoking user's new group membership has
     not taken effect yet, so a permission error on the socket would be
@@ -381,7 +394,6 @@ def wait_for_engine(
             log(f"{spec.name} is responding")
             return True
         time.sleep(delay)
-    log(f"warning: {spec.name} is not responding yet; continuing")
     return False
 
 

@@ -345,3 +345,24 @@ def test_shrink_help_says_what_prune_all_removes(capsys):
     text = " ".join(capsys.readouterr().out.split())
     assert "stopped containers" in text
     assert "all images no container uses" in text
+
+
+@pytest.mark.parametrize("broken", ["engine", "endpoint"])
+def test_a_failed_up_reaches_the_shell_as_exit_one(monkeypatch, capsys, broken):
+    runner = healthy_machine()
+    monkeypatch.setattr("bosun.client.have", lambda _name: True)
+    monkeypatch.setattr("bosun.cli.SubprocessRunner", lambda **_k: runner)
+    if broken == "engine":
+        runner.fail("docker info")
+    else:
+
+        def refuse(*_a, **_k):
+            raise OSError("connection refused")
+
+        monkeypatch.setattr("bosun.client.socket.create_connection", refuse)
+
+    assert cli.main(["up", "--no-prompt"]) == 1
+
+    shown = capsys.readouterr()
+    assert "Done." not in shown.out
+    assert {"engine": "not responding", "endpoint": "cannot reach"}[broken] in shown.out + shown.err

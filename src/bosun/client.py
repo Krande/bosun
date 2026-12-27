@@ -16,6 +16,7 @@ import pathlib
 import shutil
 import socket
 import tempfile
+import time
 from collections.abc import Callable
 
 from .config import Config
@@ -72,6 +73,23 @@ def endpoint_reachable(cfg: Config, timeout: float = 5.0) -> bool:
             return True
     except OSError:
         return False
+
+
+def wait_for_endpoint(cfg: Config, patience: float = 15.0, delay: float = 1.0) -> bool:
+    """Poll the endpoint from Windows until it answers, for about ``patience`` seconds.
+
+    For use after an engine restart: the localhost relay can pick up the new
+    listener a few seconds after the engine answers inside the distro, and until
+    then a connect is refused at once.
+    """
+    deadline = time.monotonic() + patience
+    while not endpoint_reachable(cfg):
+        if time.monotonic() >= deadline:
+            return False
+        # A bounded poll: the deadline above ends it.
+        # nosemgrep: python.lang.best-practice.sleep.arbitrary-sleep, python.lang.best-practice.arbitrary-sleep
+        time.sleep(delay)
+    return True
 
 
 def context_exists(runner: Runner, spec: EngineSpec, name: str) -> bool:
