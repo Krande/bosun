@@ -363,11 +363,16 @@ class KeepAlive:
         pythonw.exe when it exists, so the supervisor owns no console window.
         Not a .vbs or .cmd: a launcher the shell has to interpret may be
         unavailable, and a hidden launcher that fails has nowhere to say so.
+
+        -P because -m alone puts the current directory first on the import path,
+        and this inherits whichever directory bosun was run from: a bosun
+        package or a standard library name in there would be loaded instead.
         """
         interpreter = pathlib.Path(sys.executable)
         pythonw = interpreter.with_name("pythonw.exe")
         return [
             str(pythonw if pythonw.exists() else interpreter),
+            "-P",
             "-m",
             "bosun",
             *SUPERVISE_FLAGS,
@@ -482,6 +487,8 @@ class KeepAlive:
                 elif not armed:
                     self.note("keep-alive already armed")
                 armed, attempts = True, 0
+                # The supervisor's poll interval.
+                # nosemgrep: python.lang.best-practice.sleep.arbitrary-sleep, python.lang.best-practice.arbitrary-sleep
                 time.sleep(POLL_EVERY)
                 continue
 
@@ -492,6 +499,8 @@ class KeepAlive:
             if attempts > ARM_ATTEMPTS:
                 self.note(f"gave up after {attempts} attempts; run 'bosun status'")
                 return 1
+            # The pause between a bounded number of attempts.
+            # nosemgrep: python.lang.best-practice.sleep.arbitrary-sleep, python.lang.best-practice.arbitrary-sleep
             time.sleep(ARM_EVERY)
 
     # ── orchestration ─────────────────────────────────────────────────────

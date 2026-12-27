@@ -394,11 +394,12 @@ def test_kill_tree_ends_descendants_on_windows(monkeypatch):
     seen = []
     proc = StubProc()
     monkeypatch.setattr(bosun_exec.os, "name", "nt")
+    monkeypatch.setattr(bosun_exec, "resolved", lambda cmd: [f"found:{cmd[0]}", *cmd[1:]])
     monkeypatch.setattr(bosun_exec.subprocess, "run", lambda cmd, **k: seen.append(cmd))
 
     bosun_exec.kill_tree(proc)
 
-    assert seen == [["taskkill", "/F", "/T", "/PID", "4242"]]
+    assert seen == [["found:taskkill", "/F", "/T", "/PID", "4242"]]
     assert not proc.killed
 
 
