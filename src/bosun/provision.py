@@ -76,6 +76,8 @@ def run_apt(
             return res
         if attempt < attempts:
             log(f"apt lock held by another process; retrying in {delay}s ({attempt}/{attempts})")
+            # A bounded wait for whoever holds the apt lock.
+            # nosemgrep: python.lang.best-practice.sleep.arbitrary-sleep, python.lang.best-practice.arbitrary-sleep
             time.sleep(delay)
 
     log("apt still locked; stopping unattended-upgrades and repairing dpkg state")
@@ -335,12 +337,16 @@ def stop_stray_daemons(wsl: Wsl, spec: EngineSpec, log: Callable[[str], None]) -
     for _ in range(10):
         if not stray_daemons(wsl, spec):
             return True
+        # A bounded poll for the daemon to exit.
+        # nosemgrep: python.lang.best-practice.sleep.arbitrary-sleep, python.lang.best-practice.arbitrary-sleep
         time.sleep(2)
 
     remaining = stray_daemons(wsl, spec)
     if remaining:
         log(f"{spec.daemon} did not exit; sending SIGKILL")
         wsl.sh(f"kill -9 {' '.join(remaining)}", user="root", timeout=30)
+        # A short wait for the kernel to end it and release the socket.
+        # nosemgrep: python.lang.best-practice.sleep.arbitrary-sleep, python.lang.best-practice.arbitrary-sleep
         time.sleep(2)
     return True
 
@@ -393,6 +399,8 @@ def wait_for_engine(
         if wsl.ok(f"{spec.name} info", user="root", timeout=20):
             log(f"{spec.name} is responding")
             return True
+        # A bounded poll for the engine to answer.
+        # nosemgrep: python.lang.best-practice.sleep.arbitrary-sleep, python.lang.best-practice.arbitrary-sleep
         time.sleep(delay)
     return False
 

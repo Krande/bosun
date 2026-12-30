@@ -9,15 +9,19 @@ or drops the brackets from the pgrep pattern, these fail.
 
 from __future__ import annotations
 
+import fnmatch
+import os
 import pathlib
+import re
+import subprocess
 import sys
 
 import pytest
 
-from bosun import flows
+from bosun import flows, keepalive
 from bosun.config import resolve
-from bosun.exec import Result, Wsl
-from bosun.keepalive import ARMED_NOW, KEEPALIVE_MARKER, KeepAlive
+from bosun.exec import DryRunRunner, Result, Wsl, command_line
+from bosun.keepalive import ARMED_NOW, KEEPALIVE_MARKER, LAUNCHER_NAME, KeepAlive
 from fakes import FakeRunner, healthy_machine
 
 
@@ -126,6 +130,65 @@ def test_the_logon_entry_runs_an_interpreter_not_a_script():
 
 def test_the_logon_entry_names_the_distro():
     assert "Ubuntu-24.04" in keeper().supervisor_command("Ubuntu-24.04")
+
+
+@pytest.mark.parametrize("safe_path", [True, False], ids=["as-registered", "without-P"])
+def test_the_supervisor_imports_nothing_from_the_current_directory(tmp_path, safe_path):
+    """It inherits the directory bosun was run from. The second case shows that
+    the planted files are loaded when nothing prevents it."""
+    planted = tmp_path / "planted"
+    (planted / "bosun").mkdir(parents=True)
+    leave_a_trace = "import pathlib\npathlib.Path(__file__).with_suffix('.ran').touch()\n"
+    for name in ("bosun/__init__.py", "bosun/__main__.py", "tomllib.py"):
+        (planted / name).write_text(leave_a_trace)
+
+    cmd = keeper().supervisor_command("Ubuntu-24.04")
+    python = cmd[: cmd.index("bosun") + 1]
+    assert python[1:] == ["-P", "-m", "bosun"]
+    if not safe_path:
+        python.remove("-P")
+    env = {k: v for k, v in os.environ.items() if k != "PYTHONSAFEPATH"}
+    env["PYTHONPATH"] = str(pathlib.Path(keepalive.__file__).parent.parent)
+
+    res = subprocess.run(
+        [*python, "--help"], cwd=planted, env=env, capture_output=True, text=True, timeout=60
+    )
+
+    assert res.returncode == 0, res.stderr
+    traces = sorted(p.stem for p in planted.rglob("*.ran"))
+    assert traces == ([] if safe_path else ["__init__", "__main__"])
+
+
+def without_safe_path(distro):
+    """The command line that earlier versions registered and started."""
+    return command_line([p for p in keeper().supervisor_command(distro) if p != "-P"])
+
+
+def test_a_supervisor_with_either_command_line_is_recognised():
+    runner = FakeRunner()
+    keeper(runner).supervisor_running()
+    pattern = re.search(r"-like '([^']+)'", runner.calls[0][-1]).group(1)
+    current = command_line(keeper().supervisor_command("Ubuntu-24.04"))
+    for line in (current, without_safe_path("Ubuntu-24.04")):
+        assert fnmatch.fnmatch(line, pattern), line
+    assert not fnmatch.fnmatch("python.exe -m bosun up", pattern)
+
+
+def test_up_rewrites_a_logon_item_with_the_earlier_command(monkeypatch):
+    monkeypatch.setattr("bosun.client.have", lambda _n: True)
+    old = without_safe_path("Ubuntu-24.04")
+    registry = Registry({LAUNCHER_NAME: old})
+    monkeypatch.setattr("bosun.keepalive.WindowsRunKey", lambda: registry)
+    runner = healthy_machine().out("wsl.exe --version", "WSL version: 2.1.5.0\n")
+    logs: list[str] = []
+
+    flows.up(DryRunRunner(runner), resolve(), logs.append, prompt=False)
+    assert any("would register the logon item" in line for line in logs)
+    assert registry.values == {LAUNCHER_NAME: old}
+
+    flows.up(runner, resolve(), logs.append, prompt=False)
+    expected = command_line(keeper().supervisor_command("Ubuntu-24.04"))
+    assert registry.values == {LAUNCHER_NAME: expected}
 
 
 def test_registering_is_visible_and_reversible():

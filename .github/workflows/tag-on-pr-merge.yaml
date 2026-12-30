@@ -42,13 +42,13 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout main (full history; deploy-key auth so the release push bypasses branch protection)
-        uses: actions/checkout@v4
-        with:
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:  # zizmor: ignore[artipacked] the release commit and tag are pushed with this deploy key
           ref: ${{ github.ref_name }}   # main's tip, so a queued run sits on the last release
           fetch-depth: 0
           ssh-key: ${{ secrets.SOURCE_KEY }}
 
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
         with:
           python-version: "3.12"
 

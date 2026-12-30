@@ -127,7 +127,7 @@ def test_up_reports_the_endpoint_and_context():
 
 
 def test_up_carries_on_when_the_client_config_is_unusable(tmp_path, monkeypatch):
-    monkeypatch.setattr("bosun.client.shutil.which", lambda name: f"/opt/bin/{name}")
+    monkeypatch.setattr("bosun.client.find_program", lambda name: f"/opt/bin/{name}")
     config = tmp_path / ".docker" / "config.json"
     config.parent.mkdir()
     config.write_bytes(b"{ not json")
