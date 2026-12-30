@@ -16,11 +16,16 @@ import pathlib
 import shutil
 import socket
 import tempfile
+import time
 from collections.abc import Callable
 
 from .config import Config
 from .engines import EngineSpec
 from .exec import Runner, have, is_dry_run
+from .programs import find_program
+
+# Said when a program is missing, for somebody who has it as a .cmd file only.
+NEEDS_EXE = "on Windows an .exe is needed"
 
 
 def ensure_cli(runner: Runner, cfg: Config, spec: EngineSpec, log: Callable[[str], None]) -> bool:
@@ -36,12 +41,12 @@ def ensure_cli(runner: Runner, cfg: Config, spec: EngineSpec, log: Callable[[str
         return True
 
     if not cfg.client.get("install_cli", True):
-        log(f"{spec.host_cli} is not on PATH and [client].install_cli is false")
+        log(f"no {spec.host_cli} on PATH ({NEEDS_EXE}) and [client].install_cli is false")
         return False
 
     installer = str(cfg.client.get("installer") or "pixi")
     if not have(installer):
-        log(f"cannot install {spec.host_cli}: {installer} is not on PATH")
+        log(f"cannot install {spec.host_cli}: no {installer} on PATH ({NEEDS_EXE})")
         return False
 
     log(f"installing {' '.join(spec.host_cli_packages)} via {installer}")
@@ -72,6 +77,23 @@ def endpoint_reachable(cfg: Config, timeout: float = 5.0) -> bool:
             return True
     except OSError:
         return False
+
+
+def wait_for_endpoint(cfg: Config, patience: float = 15.0, delay: float = 1.0) -> bool:
+    """Poll the endpoint from Windows until it answers, for about ``patience`` seconds.
+
+    For use after an engine restart: the localhost relay can pick up the new
+    listener a few seconds after the engine answers inside the distro, and until
+    then a connect is refused at once.
+    """
+    deadline = time.monotonic() + patience
+    while not endpoint_reachable(cfg):
+        if time.monotonic() >= deadline:
+            return False
+        # A bounded poll: the deadline above ends it.
+        # nosemgrep: python.lang.best-practice.sleep.arbitrary-sleep, python.lang.best-practice.arbitrary-sleep
+        time.sleep(delay)
+    return True
 
 
 def context_exists(runner: Runner, spec: EngineSpec, name: str) -> bool:
@@ -167,7 +189,7 @@ def _print_manual_instructions(
             f"key={cert_dir / 'key.pem'}",
         ]
     log(
-        f"{spec.host_cli} is not on PATH, so the context was not created.\n"
+        f"no {spec.host_cli} on PATH ({NEEDS_EXE}), so the context was not created.\n"
         f"    The engine inside the distro is ready - reach it with "
         f"'wsl -d {cfg.distro_name} {spec.name} info'.\n"
         f"    Once a client is installed, run:\n"
@@ -294,7 +316,7 @@ def wire_plugins(
     usable: list[str] = []
     dirs: list[str] = []
     for name in spec.cli_plugins:
-        source = shutil.which(name)
+        source = find_program(name)
         if source is None:
             continue
         if not is_plugin(runner, name):

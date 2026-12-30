@@ -281,14 +281,24 @@ def test_register_prefers_wsl_over_a_launcher():
     runner = FakeRunner()
     distro.register(runner, "Ubuntu-24.04", lambda _: None)
     assert runner.ran("--no-launch")
-    assert not runner.ran("where ")
+    assert not runner.ran("install --root")
 
 
-def test_register_falls_back_to_the_launcher():
+def test_register_falls_back_to_the_launcher(monkeypatch):
+    monkeypatch.setattr("bosun.distro.programs.find_program", lambda name: rf"C:\Apps\{name}")
     runner = FakeRunner().fail("wsl.exe --install", stderr="no such distribution")
     distro.register(runner, "Ubuntu-24.04", lambda _: None)
-    assert runner.ran("where ubuntu2404.exe")
     assert runner.ran("ubuntu2404.exe install --root")
+
+
+def test_register_reports_a_launcher_the_runner_would_not_find(monkeypatch):
+    """`where` also finds one in the current directory, which is never started."""
+    monkeypatch.setattr("bosun.distro.programs.find_program", lambda _name: None)
+    runner = FakeRunner().fail("wsl.exe --install", stderr="no such distribution")
+    logs: list[str] = []
+    distro.register(runner, "Ubuntu-24.04", logs.append)
+    assert not runner.ran("ubuntu")
+    assert len(logs) == 1 and "no launcher found" in logs[0]
 
 
 @pytest.mark.parametrize(

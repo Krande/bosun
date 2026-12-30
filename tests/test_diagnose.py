@@ -78,6 +78,30 @@ def test_a_pending_systemd_setting_is_only_reported_when_it_is_set(conf, claimed
     assert ("wsl.conf changes applied" in names(checks)) is claimed
 
 
+@pytest.mark.parametrize("expose", ["tcp", "unix"])
+def test_a_daemon_json_that_does_not_parse_fails_with_the_reason(expose):
+    cfg = resolve(overrides={"engine": {"expose": expose}})
+    healthy = names(diagnose.run_checks(healthy_machine(), cfg, DOCKER))
+    runner = healthy_machine().out("cat /etc/docker/daemon.json", '{"debug": true,}')
+    checks = diagnose.run_checks(runner, cfg, DOCKER)
+    assert names(checks) == healthy
+    assert not diagnose.healthy(checks)
+    check = next(c for c in checks if DOCKER.daemon_json in c.name)
+    assert not check.ok
+    assert "line 1 column" in check.detail
+
+
+def test_a_daemon_json_that_cannot_be_looked_for_is_reported_on_one_line():
+    """wsl.exe's own failures span several lines, which would break the table."""
+    answer = Result(4294967295, "The operation failed.\nError code: E_FAIL\n")
+    runner = healthy_machine().on(DOCKER.daemon_json, answer)
+    checks = diagnose.run_checks(runner, resolve(overrides={"engine": {"expose": "unix"}}), DOCKER)
+    assert not diagnose.healthy(checks)
+    check = next(c for c in checks if DOCKER.daemon_json in c.name)
+    assert "could not find out whether" in check.detail
+    assert check.detail.endswith("The operation failed. Error code: E_FAIL")
+
+
 def test_missing_group_membership_explains_the_restart():
     runner = healthy_machine(in_group=False)
     checks = diagnose.run_checks(runner, resolve(), DOCKER)

@@ -557,6 +557,16 @@ def test_up_makes_up_for_a_restart_that_did_not_happen(up):
 
 
 @needs_openssl
+def test_certificates_are_not_loaded_while_the_engine_stays_silent(up):
+    up.runner.fail("docker info")
+    with pytest.raises(BosunError, match="docker is not responding"):
+        up()
+    up.runner.out("docker info", "")
+    assert up() == 1, "still pending, although the engine answers by now"
+    assert up() == 0
+
+
+@needs_openssl
 def test_dry_run_writes_nothing(up, root, tmp_path):
     assert up(DryRunRunner) == 0
     assert not root.exists()

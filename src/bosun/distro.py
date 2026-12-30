@@ -26,7 +26,7 @@ import string
 import time
 from collections.abc import Callable
 
-from . import wslconf
+from . import programs, wslconf
 from .config import Config
 from .exec import ABSENT, BosunError, Result, Runner, Wsl
 
@@ -256,7 +256,7 @@ def register(runner: Runner, name: str, log: Callable[[str], None]) -> None:
         return
 
     for launcher in _launchers(name):
-        if runner.run(["where", launcher], timeout=10, read_only=True).ok:
+        if programs.find_program(launcher) is not None:
             log(f"registering via {launcher}")
             runner.run([launcher, "install", "--root"], timeout=INSTALL_TIMEOUT)
             return
@@ -430,6 +430,8 @@ def restart(wsl: Wsl, runner: Runner, log: Callable[[str], None], *, wait: int =
     """Shut WSL down so wsl.conf and group changes take effect on next start."""
     log("restarting WSL")
     wsl.shutdown()
+    # A bounded wait: nothing reports that WSL has finished shutting down.
+    # nosemgrep: python.lang.best-practice.sleep.arbitrary-sleep, python.lang.best-practice.arbitrary-sleep
     time.sleep(wait)
     if wsl.distro:
         runner.run(["wsl.exe", "-d", wsl.distro, "-u", "root", "--", "true"], timeout=60)

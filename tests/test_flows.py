@@ -7,9 +7,11 @@ that a healthy machine is left completely alone on a second run.
 
 from __future__ import annotations
 
+import contextlib
+
 import pytest
 
-from bosun import flows
+from bosun import flows, provision
 from bosun.config import resolve
 from bosun.engines import UnsupportedEngine
 from bosun.exec import ABSENT, BosunError, Result
@@ -50,6 +52,29 @@ def test_up_is_idempotent_on_a_provisioned_machine():
     assert not runner.ran("systemctl restart docker")
     assert not runner.ran("wsl.exe --shutdown")
     assert not runner.ran("apt-get")
+
+
+def test_up_stops_at_a_broken_daemon_json_before_writing_anything():
+    """Even where earlier steps have work to do: wsl.conf, and a WSL restart."""
+    runner = healthy_machine(in_group=False)
+    runner.out("cat /etc/wsl.conf", "")
+    runner.out("cat /etc/docker/daemon.json", '{"debug": true,}')
+    with pytest.raises(BosunError, match=r"/etc/docker/daemon\.json.*line 1 column"):
+        flows.up(runner, resolve(), lambda _: None, prompt=False)
+    assert not runner.ran("write ")
+    assert not runner.ran("usermod")
+    assert not runner.ran("wsl.exe --shutdown")
+
+
+@pytest.mark.parametrize(
+    "answer", [Result(ABSENT, "", "timed out", timed_out=True), Result(4294967295), Result(1)]
+)
+def test_up_stops_when_it_cannot_tell_whether_there_is_a_daemon_json(answer):
+    runner = healthy_machine(in_group=False).out("cat /etc/wsl.conf", "")
+    runner.on("/etc/docker/daemon.json", answer)
+    with pytest.raises(BosunError, match=r"could not find out whether /etc/docker/daemon\.json"):
+        flows.up(runner, resolve(), lambda _: None, prompt=False)
+    assert all(runner.read_flags), "something was changed"
 
 
 def test_up_restarts_wsl_when_group_membership_changes():
@@ -125,7 +150,7 @@ def test_up_reports_the_endpoint_and_context():
 
 
 def test_up_carries_on_when_the_client_config_is_unusable(tmp_path, monkeypatch):
-    monkeypatch.setattr("bosun.client.shutil.which", lambda name: f"/opt/bin/{name}")
+    monkeypatch.setattr("bosun.client.find_program", lambda name: f"/opt/bin/{name}")
     config = tmp_path / ".docker" / "config.json"
     config.parent.mkdir()
     config.write_bytes(b"{ not json")
@@ -137,6 +162,139 @@ def test_up_carries_on_when_the_client_config_is_unusable(tmp_path, monkeypatch)
     assert "Done." in out
     assert any("warning" in line and str(config) in line for line in out)
     assert config.read_bytes() == b"{ not json"
+
+
+# ── up: the engine or its endpoint does not answer ─────────────────────────
+
+
+SILENT = Result(1, "", "Cannot connect to the Docker daemon")
+
+
+def engine_machine(*, answers=True, after_restart=True, after_shutdown=True, **kwargs):
+    """A healthy machine whose engine starts or stops answering at a restart."""
+    state = {"up": answers}
+
+    def becomes(value):
+        def change(_joined):
+            state["up"] = value
+            return Result(0)
+
+        return change
+
+    runner = healthy_machine(**kwargs)
+    runner.on("docker info", lambda _: Result(0) if state["up"] else SILENT)
+    runner.on("systemctl restart docker", becomes(after_restart))
+    runner.on("wsl.exe --shutdown", becomes(after_shutdown))
+    return runner.out("journalctl -u docker", "dockerd: made-up reason\n")
+
+
+def endpoint(monkeypatch, *answers, takes=0):
+    """Script the Windows-side connects; the last answer repeats. Returns the attempts.
+
+    Each connect takes ``takes`` seconds of the virtual clock.
+    """
+    attempts = []
+
+    def connect(address, **_kwargs):
+        attempts.append(address)
+        provision.time.sleep(takes)
+        if not answers[min(len(attempts), len(answers)) - 1]:
+            raise OSError("connection refused")
+        return contextlib.nullcontext()
+
+    monkeypatch.setattr("bosun.client.socket.create_connection", connect)
+    return attempts
+
+
+def assert_silent_engine_error(error, out):
+    message = str(error.value)
+    assert "docker is not responding: waited 60s for docker.service" in message
+    assert "dockerd: made-up reason" in message
+    assert "Done." not in out
+
+
+def test_up_fails_when_the_engine_stays_silent_after_its_restart():
+    runner = engine_machine(answers=False, after_restart=False)
+    out: list[str] = []
+    with pytest.raises(BosunError) as error:
+        flows.up(runner, resolve(), out.append, prompt=False)
+    assert_silent_engine_error(error, out)
+    assert runner.count("systemctl restart docker") == 1
+
+
+def test_up_restarts_an_engine_that_is_silent_after_the_group_restart():
+    runner = engine_machine(after_shutdown=False, in_group=False)
+    out: list[str] = []
+    assert flows.up(runner, resolve(), out.append, prompt=False) == 0
+    assert runner.count("systemctl restart docker") == 1
+    assert "Done." in out
+
+
+def test_up_fails_when_the_engine_is_silent_after_the_group_restart_and_its_own():
+    runner = engine_machine(after_shutdown=False, after_restart=False, in_group=False)
+    out: list[str] = []
+    with pytest.raises(BosunError) as error:
+        flows.up(runner, resolve(), out.append, prompt=False)
+    assert "docker is responding" in out, "it answered before the WSL restart"
+    assert_silent_engine_error(error, out)
+    assert runner.count("systemctl restart docker") == 1
+
+
+def test_up_succeeds_when_the_restart_brings_the_engine_back():
+    runner = engine_machine(answers=False)
+    out: list[str] = []
+    assert flows.up(runner, resolve(), out.append, prompt=False) == 0
+    assert runner.count("systemctl restart docker") == 1
+    assert "Done." in out
+    assert not any("not responding" in line for line in out), "the first probe only decides"
+
+
+@pytest.mark.parametrize("takes", [0, 5], ids=["refused", "timing-out"])
+def test_up_finishes_its_steps_but_fails_when_the_endpoint_stays_closed(monkeypatch, takes):
+    attempts = endpoint(monkeypatch, False, takes=takes)
+    runner = engine_machine().out("context ls", "default\n")
+    runner.on("command -v kubectl", Result(1)).out("dl.k8s.io", "v1.31.4\n")
+    cfg = resolve(overrides={"kubernetes": {"enabled": True}})
+    out: list[str] = []
+
+    assert flows.up(runner, cfg, out.append, prompt=False) == 1
+
+    assert len(attempts) > 2
+    # The first check, then 15s of polling that one last pause and try can overrun.
+    assert 15 <= provision.time.monotonic() <= takes + 15 + 1 + takes
+    assert runner.count("systemctl restart docker") == 1
+    assert runner.ran("context create bosun")
+    assert runner.ran("pkgs.k8s.io")
+    assert runner.ran("dbus-launch true")
+    assert "Done." not in out
+    assert "cannot reach tcp://127.0.0.1:2375" in out[-1]
+    assert "wsl --shutdown" in out[-1]
+
+
+@pytest.mark.parametrize("refused", [1, 5], ids=["at-once", "later"])
+def test_up_succeeds_when_the_endpoint_opens_after_the_restart(monkeypatch, refused):
+    attempts = endpoint(monkeypatch, *[False] * refused, True)
+    runner = engine_machine()
+    out: list[str] = []
+    assert flows.up(runner, resolve(), out.append, prompt=False) == 0
+    assert len(attempts) == refused + 1, "polling stops at the first success"
+    assert runner.count("systemctl restart docker") == 1
+    assert "Done." in out
+
+
+def test_up_does_not_check_an_endpoint_in_unix_mode(monkeypatch):
+    attempts = endpoint(monkeypatch, False)
+    cfg = resolve(overrides={"engine": {"expose": "unix"}})
+    assert flows.up(engine_machine(), cfg, lambda _: None, prompt=False) == 0
+    assert attempts == []
+
+
+def test_a_missing_host_cli_does_not_fail_up(monkeypatch):
+    monkeypatch.setattr("bosun.client.have", lambda _name: False)
+    out: list[str] = []
+    assert flows.up(engine_machine(), resolve(), out.append, prompt=False) == 0
+    assert any("cannot install docker" in line for line in out)
+    assert "Done." in out
 
 
 # ── down ───────────────────────────────────────────────────────────────────

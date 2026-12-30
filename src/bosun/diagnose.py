@@ -15,7 +15,7 @@ from __future__ import annotations
 import sys
 from dataclasses import dataclass
 
-from . import client, provision, wslconf
+from . import client, daemonjson, provision, wslconf
 from . import distro as distro_mod
 from .config import Config
 from .engines import EngineSpec
@@ -93,13 +93,21 @@ def run_checks(runner: Runner, cfg: Config, spec: EngineSpec) -> list[Check]:
         )
     )
 
-    daemon_cfg = wsl.read_file(spec.daemon_json)
+    # A missing file is fine when nothing is exposed. One that cannot be read or
+    # parsed never is: 'bosun up' stops at it, and so may the engine.
+    problem = ""
+    try:
+        daemon_cfg = wsl.read_existing_bytes(spec.daemon_json)
+        daemonjson.parse(daemon_cfg, spec.daemon_json)
+    except BosunError as exc:
+        # One line, because it goes in a table.
+        daemon_cfg, problem = b"", " ".join(str(exc).split())
     checks.append(
         Check(
             f"{spec.daemon_json} present",
             bool(daemon_cfg.strip()),
-            "",
-            required=cfg.expose != "unix",
+            problem,
+            required=bool(problem) or cfg.expose != "unix",
         )
     )
 
@@ -130,7 +138,8 @@ def run_checks(runner: Runner, cfg: Config, spec: EngineSpec) -> list[Check]:
         )
 
     cli = have(spec.host_cli)
-    checks.append(Check(f"{spec.host_cli} on the Windows PATH", cli, required=False))
+    detail = "" if cli else client.NEEDS_EXE
+    checks.append(Check(f"{spec.host_cli} on the Windows PATH", cli, detail, required=False))
 
     if cli and cfg.expose != "unix":
         ctx = runner.run(

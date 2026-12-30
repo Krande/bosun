@@ -13,7 +13,7 @@ from collections.abc import Callable, Sequence
 from . import daemonjson
 from .config import Config
 from .engines import EngineSpec
-from .exec import ABSENT, BosunError, Wsl
+from .exec import ABSENT, BosunError, Wsl, is_dry_run
 
 # What apt and dpkg print when another process holds the lock.
 #
@@ -76,6 +76,8 @@ def run_apt(
             return res
         if attempt < attempts:
             log(f"apt lock held by another process; retrying in {delay}s ({attempt}/{attempts})")
+            # A bounded wait for whoever holds the apt lock.
+            # nosemgrep: python.lang.best-practice.sleep.arbitrary-sleep, python.lang.best-practice.arbitrary-sleep
             time.sleep(delay)
 
     log("apt still locked; stopping unattended-upgrades and repairing dpkg state")
@@ -291,6 +293,11 @@ def ensure_engine(wsl: Wsl, cfg: Config, spec: EngineSpec, log: Callable[[str], 
         raise BosunError(f"{spec.name} still not on PATH after installation")
 
 
+def check_daemon_json(wsl: Wsl, spec: EngineSpec) -> None:
+    """Raise BosunError when the live daemon.json cannot be read or parsed."""
+    daemonjson.parse(wsl.read_existing_bytes(spec.daemon_json), spec.daemon_json)
+
+
 def configure_daemon(wsl: Wsl, cfg: Config, spec: EngineSpec, log: Callable[[str], None]) -> bool:
     """Write daemon.json and the systemd drop-in. Returns True when changed.
 
@@ -300,8 +307,9 @@ def configure_daemon(wsl: Wsl, cfg: Config, spec: EngineSpec, log: Callable[[str
     override_dir = f"/etc/systemd/system/{spec.service}.service.d"
     override_path = f"{override_dir}/bosun.conf"
 
-    # Both read before either is written, so a failed read changes nothing.
-    current = wsl.read_existing_file(spec.daemon_json)
+    # Both read before either is written, so a failed read changes nothing. Nor
+    # does a daemon.json that does not parse: needs_update raises.
+    current = wsl.read_existing_bytes(spec.daemon_json)
     current_override = wsl.read_existing_file(override_path)
     changed = False
 
@@ -310,7 +318,15 @@ def configure_daemon(wsl: Wsl, cfg: Config, spec: EngineSpec, log: Callable[[str
         wsl.sh(f"mkdir -p {spec.daemon_dir()}", user="root", timeout=15)
         if current.strip():
             backup = f"{spec.daemon_json}.bosun.bak"
-            res = wsl.sh(f"cp {spec.daemon_json} {backup}", user="root", timeout=15)
+            # The first backup is the file from before bosun, so it is kept.
+            # Moved into place, so a copy cut short never passes for it.
+            res = wsl.sh(
+                f"[ -e {backup} ] || "
+                f"{{ cp {spec.daemon_json} {backup}.tmp && mv {backup}.tmp {backup}; }}",
+                user="root",
+                timeout=15,
+                display=f"cp {spec.daemon_json} {backup} (unless it exists)",
+            )
             if not res.ok:
                 raise BosunError(
                     f"could not back up {spec.daemon_json} to {backup}, so it was left as is: "
@@ -376,22 +392,42 @@ def stop_stray_daemons(wsl: Wsl, spec: EngineSpec, log: Callable[[str], None]) -
 
     log(f"stopping {spec.daemon} started outside systemd (pid {', '.join(pids)})")
     wsl.sh(f"kill {' '.join(pids)}", user="root", timeout=30)
+    if is_dry_run(wsl.runner):  # still running, so there is no exit to wait for
+        return True
 
     for _ in range(10):
         if not stray_daemons(wsl, spec):
             return True
+        # A bounded poll for the daemon to exit.
+        # nosemgrep: python.lang.best-practice.sleep.arbitrary-sleep, python.lang.best-practice.arbitrary-sleep
         time.sleep(2)
 
     remaining = stray_daemons(wsl, spec)
     if remaining:
         log(f"{spec.daemon} did not exit; sending SIGKILL")
         wsl.sh(f"kill -9 {' '.join(remaining)}", user="root", timeout=30)
+        # A short wait for the kernel to end it and release the socket.
+        # nosemgrep: python.lang.best-practice.sleep.arbitrary-sleep, python.lang.best-practice.arbitrary-sleep
         time.sleep(2)
     return True
 
 
+def _engine_error(wsl: Wsl, spec: EngineSpec, problem: str) -> BosunError:
+    """An error with the daemon's own journal, which says why; systemctl does not."""
+    journal = wsl.sh(
+        f"journalctl -u {spec.service} -n 30 --no-pager",
+        user="root",
+        timeout=60,
+        read_only=True,
+    )
+    return BosunError(f"{problem}\n\n--- last journal lines ---\n{journal.stdout.strip()}")
+
+
 def restart_engine(wsl: Wsl, spec: EngineSpec, log: Callable[[str], None]) -> None:
-    """Restart the engine and wait for its API to answer."""
+    """Restart the engine. Raises BosunError unless its API answers afterwards.
+
+    A dry run only prints the restart, so it does not wait for an answer.
+    """
     # Before systemd's daemon can bind, anything already holding the socket has
     # to let go — see stop_stray_daemons.
     stop_stray_daemons(wsl, spec, log)
@@ -400,24 +436,21 @@ def restart_engine(wsl: Wsl, spec: EngineSpec, log: Callable[[str], None]) -> No
     wsl.sh(f"systemctl enable {spec.service}", user="root", timeout=90)
     res = wsl.sh(f"systemctl restart {spec.service}", user="root", timeout=180)
     if not res.ok:
-        # The daemon's own journal says why; systemctl's exit code does not.
-        journal = wsl.sh(
-            f"journalctl -u {spec.service} -n 30 --no-pager",
-            user="root",
-            timeout=60,
-            read_only=True,
+        raise _engine_error(wsl, spec, f"{spec.service} failed to start:\n{res.stderr.strip()}")
+    if is_dry_run(wsl.runner):
+        return
+    start = time.monotonic()
+    if not wait_for_engine(wsl, spec, log):
+        waited = round(time.monotonic() - start)
+        raise _engine_error(
+            wsl, spec, f"{spec.name} is not responding: waited {waited}s for {spec.service}.service"
         )
-        raise BosunError(
-            f"{spec.service} failed to start:\n{res.stderr.strip()}\n\n"
-            f"--- last journal lines ---\n{journal.stdout.strip()}"
-        )
-    wait_for_engine(wsl, spec, log)
 
 
 def wait_for_engine(
     wsl: Wsl, spec: EngineSpec, log: Callable[[str], None], *, attempts: int = 20, delay: int = 3
 ) -> bool:
-    """Poll the engine's API until it answers.
+    """Poll the engine's API until it answers. Returns False when it never does.
 
     Probed as root: at this point the invoking user's new group membership has
     not taken effect yet, so a permission error on the socket would be
@@ -427,8 +460,9 @@ def wait_for_engine(
         if wsl.ok(f"{spec.name} info", user="root", timeout=20):
             log(f"{spec.name} is responding")
             return True
+        # A bounded poll for the engine to answer.
+        # nosemgrep: python.lang.best-practice.sleep.arbitrary-sleep, python.lang.best-practice.arbitrary-sleep
         time.sleep(delay)
-    log(f"warning: {spec.name} is not responding yet; continuing")
     return False
 
 

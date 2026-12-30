@@ -35,7 +35,7 @@ def virtual_clock(monkeypatch):
         time=lambda: state["now"],
     )
 
-    for module in ("bosun.provision", "bosun.distro", "bosun.exec"):
+    for module in ("bosun.provision", "bosun.distro", "bosun.exec", "bosun.client"):
         monkeypatch.setattr(f"{module}.time", fake, raising=False)
 
 
