@@ -39,7 +39,7 @@ def fake_binaries(tmp_path, monkeypatch):
         path = bin_dir / f"{name}.exe"
         path.write_bytes(b"binary contents")
         binaries[name] = str(path)
-    monkeypatch.setattr("bosun.client.shutil.which", lambda n: binaries.get(n))
+    monkeypatch.setattr("bosun.client.find_program", lambda n: binaries.get(n))
     return bin_dir
 
 
@@ -127,7 +127,7 @@ def test_json_without_a_schema_version_is_rejected(tmp_path, fake_binaries):
 
 
 def test_a_binary_absent_from_path_is_skipped(tmp_path, monkeypatch):
-    monkeypatch.setattr("bosun.client.shutil.which", lambda _n: None)
+    monkeypatch.setattr("bosun.client.find_program", lambda _n: None)
     assert client.wire_plugins(responding(), resolve(), DOCKER, lambda _: None, tmp_path) == []
 
 
