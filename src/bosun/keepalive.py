@@ -70,11 +70,11 @@ import re
 import sys
 import time
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Protocol
 
-from . import wslconf
-from .exec import Runner, Wsl, command_line, is_dry_run
+from . import hostfile, wslconf
+from .exec import BosunError, Runner, Wsl, command_line, is_dry_run
 
 # The .wslconfig key that keeps an idle instance running. See the module doc.
 IDLE_SECTION = "general"
@@ -111,8 +111,7 @@ def wslconfig_path(home: pathlib.Path | None = None) -> pathlib.Path:
 
 
 def idle_setting_present(home: pathlib.Path | None = None) -> bool:
-    path = wslconfig_path(home)
-    text = path.read_text(encoding="utf-8-sig") if path.is_file() else ""
+    text = hostfile.read(wslconfig_path(home)).text
     return wslconf.get(text, IDLE_SECTION, IDLE_KEY) == IDLE_NEVER
 
 
@@ -127,22 +126,28 @@ def write_idle_setting(
 
     With ``dry_run`` the file is left alone and True means it would change.
 
-    Edited in place with the same section-preserving editor as wsl.conf: this
-    file also carries memory, networking and DNS settings bosun must not touch.
+    Only that key's line is touched, with the same section-preserving editor as
+    wsl.conf: this file also carries memory, networking and DNS settings bosun
+    must not touch. The encoding and line endings stay as they were.
+
+    Raises BosunError, leaving the file as it was, when it cannot be read or
+    written.
     """
     path = wslconfig_path(home)
-    current = path.read_text(encoding="utf-8-sig") if path.is_file() else ""
-    if enabled:
-        wanted = wslconf.set_key(current, IDLE_SECTION, IDLE_KEY, IDLE_NEVER)
+    current = hostfile.read(path)
+    if not enabled:
+        wanted = wslconf.remove_key(current.text, IDLE_SECTION, IDLE_KEY)
+    elif wslconf.get(current.text, IDLE_SECTION, IDLE_KEY) == IDLE_NEVER:
+        return False  # however the line is spelled
     else:
-        wanted = wslconf.remove_key(current, IDLE_SECTION, IDLE_KEY)
-    if wanted == current or (not current and not enabled):
+        wanted = wslconf.set_key(current.text, IDLE_SECTION, IDLE_KEY, IDLE_NEVER)
+    if wanted == current.text:
         return False
     if dry_run:
         verb = "set" if enabled else "remove"
         log(f"[dry-run] would {verb} [{IDLE_SECTION}] {IDLE_KEY}={IDLE_NEVER} in {path}")
         return True
-    path.write_text(wanted, encoding="utf-8")
+    hostfile.write(path, replace(current, text=wanted))
     verb = "set" if enabled else "removed"
     log(f"{verb} [{IDLE_SECTION}] {IDLE_KEY}={IDLE_NEVER} in {path}")
     return True
@@ -564,9 +569,16 @@ class KeepAlive:
         Order matters: stop the supervisor before letting go of the bus, or it
         re-arms within the poll interval and the command looks like it did
         nothing.
+
+        A .wslconfig that cannot be edited is raised only after the rest is
+        done, so it leaves nothing behind that would hold the distro.
         """
-        if self.uses_setting and self.write_setting(enabled=False) and not self.dry_run:
-            self.log("WSL will idle the distro out again after the next 'wsl --shutdown'")
+        failure: BosunError | None = None
+        try:
+            if self.uses_setting and self.write_setting(enabled=False) and not self.dry_run:
+                self.log("WSL will idle the distro out again after the next 'wsl --shutdown'")
+        except BosunError as exc:
+            failure = exc
         if self.stop_supervisor():
             self.log("supervisor stopped")
         if self.unregister():
@@ -575,6 +587,8 @@ class KeepAlive:
             self.disarm(distro)
             if not self.dry_run:
                 self.log("released the distro; WSL will idle it out in about a minute")
+        if failure is not None:
+            raise failure
 
     def describe(self, wsl: Wsl | None, running: bool) -> str:
         """Report what is actually true, not what was attempted.
@@ -583,7 +597,11 @@ class KeepAlive:
         otherwise sends you hunting for the wrong problem later.
         """
         if self.uses_setting:
-            if idle_setting_present(self.home):
+            try:
+                present = idle_setting_present(self.home)
+            except BosunError as exc:
+                return f"unknown - {exc}"
+            if present:
                 return f"held by .wslconfig ([{IDLE_SECTION}] {IDLE_KEY}={IDLE_NEVER})"
             return f"NOT held - [{IDLE_SECTION}] {IDLE_KEY} is not set in .wslconfig"
 
