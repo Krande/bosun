@@ -10,12 +10,18 @@ specific probe.
 from __future__ import annotations
 
 import base64
+import os
+import pathlib
+import shutil
+import subprocess
 from collections.abc import Callable, Sequence
+
+import pytest
 
 from bosun import daemonjson
 from bosun.config import resolve
 from bosun.engines import DOCKER
-from bosun.exec import MISSING_FILE, Result
+from bosun.exec import ABSENT, Result
 
 
 class FakeRunner:
@@ -48,7 +54,7 @@ class FakeRunner:
 
     def missing(self, path: str) -> FakeRunner:
         """``path`` does not exist in the distro: cat fails and the probe confirms it."""
-        return self.fail(f"cat {path}").on(f"[ -e {path} ]", Result(MISSING_FILE))
+        return self.fail(f"cat {path}").on(f"[ -e {path} ]", Result(ABSENT))
 
     def run(
         self,
@@ -114,6 +120,39 @@ class FakeRunner:
         return bool(flags) and all(flags)
 
 
+needs_bash = pytest.mark.skipif(
+    os.name == "nt" or shutil.which("bash") is None, reason="needs a native bash"
+)
+
+
+class LocalBash:
+    """Runs what Wsl sends into the distro in this machine's own shell instead.
+
+    With ``home``, stub commands added by :meth:`stub` come first on the PATH.
+    That is set in its profile, because a login shell resets the PATH.
+    """
+
+    def __init__(self, home: pathlib.Path | None = None):
+        self.read_flags: list[bool] = []
+        self.env = None
+        if home is not None:
+            self.bin = home / "bin"
+            self.bin.mkdir()
+            (home / ".bash_profile").write_text(f"export PATH='{self.bin}':\"$PATH\"\n")
+            self.env = {**os.environ, "HOME": str(home)}
+
+    def stub(self, name: str, script: str) -> None:
+        path = self.bin / name
+        path.write_text(f"#!/bin/sh\n{script}\n")
+        path.chmod(0o755)
+
+    def run(self, cmd, *, read_only=False, timeout=None, **_):
+        self.read_flags.append(read_only)
+        inner = list(cmd)[list(cmd).index("--") + 1 :]
+        res = subprocess.run(inner, capture_output=True, text=True, timeout=timeout, env=self.env)
+        return Result(res.returncode, res.stdout, res.stderr)
+
+
 def healthy_machine(
     distro: str = "Ubuntu-24.04",
     user: str = "dev",
@@ -137,7 +176,7 @@ def healthy_machine(
     runner.out("list-unit-files", f"{engine}.service\n")
     # pgrep exits 1 when nothing matches: no apt run is in flight.
     runner.on("pgrep -f", Result(1))
-    runner.on("grep -qx docker", Result(0 if in_group else 1))
+    runner.on("id -nG", Result(0 if in_group else ABSENT))
     runner.out("context ls", "default\nbosun\n")
     runner.out(f"{engine} info", "Server Version: 27.0.0\n")
     runner.out("cat /etc/wsl.conf", "[boot]\nsystemd=true\n\n[user]\ndefault=dev\n")

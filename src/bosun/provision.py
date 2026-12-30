@@ -13,7 +13,7 @@ from collections.abc import Callable, Sequence
 from . import daemonjson
 from .config import Config
 from .engines import EngineSpec
-from .exec import BosunError, Wsl, is_dry_run
+from .exec import ABSENT, BosunError, Wsl, is_dry_run
 
 # What apt and dpkg print when another process holds the lock.
 #
@@ -165,13 +165,32 @@ def apt_install(
 
 
 def engine_present(wsl: Wsl, spec: EngineSpec) -> bool:
-    return wsl.ok(f"command -v {spec.name}", user="root", timeout=15)
+    """Whether the distro has the engine's command. Raises when it cannot tell.
+
+    WSL appends the Windows PATH, where Docker Desktop keeps a ``docker`` script
+    that only says it is not set up for this distro. That is not an engine here.
+    """
+    return wsl.present(
+        f"found=$(command -v {spec.name}) || exit {ABSENT}\n"
+        f"case $found in /mnt/*) exit {ABSENT};; esac",
+        f"{spec.name} is installed",
+        timeout=15,
+    )
 
 
 def service_unit_present(wsl: Wsl, spec: EngineSpec) -> bool:
-    return wsl.ok(
-        f"systemctl list-unit-files | awk '{{print $1}}' | grep -qx {spec.service}.service",
-        user="root",
+    """Whether systemd knows the engine's service. Raises when it cannot tell.
+
+    The list is taken first and searched afterwards: in a pipeline a systemctl
+    that fails looks the same as a list without the unit.
+    """
+    unit = f"{spec.service}.service"
+    return wsl.present(
+        "units=$(systemctl list-unit-files) || exit 1\n"
+        '[ -n "$units" ] || { echo "systemctl listed no units" >&2; exit 1; }\n'
+        f'while read -r unit _; do [ "$unit" != {unit} ] || exit 0; done <<< "$units"\n'
+        f"exit {ABSENT}",
+        f"{unit} exists",
         timeout=20,
     )
 
@@ -215,20 +234,48 @@ def ensure_engine(wsl: Wsl, cfg: Config, spec: EngineSpec, log: Callable[[str], 
 
     The distro packages need no third-party repo and are usually sufficient, so
     they are tried first; the vendor repo is a fallback rather than the default.
-    Both paths end at the same verification, and a failed first attempt is not
-    an error — only a failed second one is.
+    A first attempt that installs nothing is not an error, but one that leaves
+    only the command or only the service is.
+
+    The fallback purges the distro packages, so it is only for a distro that has
+    no engine: none at the start of the run, and neither the command nor the
+    service after the first attempt. A probe without an answer raises.
     """
-    if engine_present(wsl, spec) and service_unit_present(wsl, spec):
+    had_engine = engine_present(wsl, spec)
+    if had_engine and service_unit_present(wsl, spec):
         log(f"{spec.name} already installed")
         return
 
     apt_update(wsl, cfg, log)
 
     log(f"installing {spec.name} from the distro repositories")
-    apt_install(wsl, cfg, spec.distro_packages, log, check=False)
-    if engine_present(wsl, spec) and service_unit_present(wsl, spec):
+    # An engine from elsewhere can conflict with these; apt would remove it.
+    keep = ["--no-remove"] if had_engine else []
+    apt_install(wsl, cfg, [*keep, *spec.distro_packages], log, check=False)
+    found = {
+        f"the {spec.name} command": engine_present(wsl, spec),
+        f"{spec.service}.service": service_unit_present(wsl, spec),
+    }
+    if all(found.values()):
         log(f"{spec.name} installed from the distro repositories")
         return
+
+    if had_engine or any(found.values()):
+        missing = " and ".join(what for what, there in found.items() if not there)
+        # No advice to remove it: that leaves a mask, which counts as a service.
+        message = (
+            f"{spec.name} is incomplete in the distro (missing: {missing}), and installing the "
+            "distro packages did not fix that.\n"
+            "bosun does not replace an engine that is already there. In the distro, reinstall "
+            "the package it came from, then re-run bosun up."
+        )
+        if spec.purge_deletes_data:
+            message += (
+                f" For example:\n\n    sudo apt-get install --reinstall {spec.purge_deletes_data}"
+                f"\n\nDo not purge {spec.purge_deletes_data}: that deletes all images, containers "
+                "and volumes."
+            )
+        raise BosunError(message)
 
     if spec.upstream_repo is None:
         raise BosunError(
