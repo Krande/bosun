@@ -46,27 +46,15 @@ from __future__ import annotations
 
 import base64
 import contextlib
-import itertools
 import os
 import shlex
-import shutil
 import subprocess
 import sys
 from collections.abc import Sequence
 from dataclasses import dataclass, field
 from typing import Protocol
 
-# Names the scratch files write_file streams through. A counter rather than a
-
-
-# timestamp: two writes inside the same millisecond would otherwise collide and
-
-
-# the second would install the first one's content.
-
-
-_tmp_counter = itertools.count()
-
+from .programs import find_program, resolved
 
 # The byte that gives UTF-16 away, spelled without an escape so this file
 # contains no literal NUL of its own.
@@ -240,8 +228,10 @@ def kill_tree(proc: subprocess.Popen) -> None:
     """
     if os.name == "nt":
         try:
-            subprocess.run(
-                ["taskkill", "/F", "/T", "/PID", str(proc.pid)],
+            # An argument list without a shell: a fixed name and a process id.
+            # nosemgrep: python.lang.security.audit.dangerous-subprocess-use-audit.dangerous-subprocess-use-audit, python.lang.security.audit.dangerous-subprocess-use-audit
+            subprocess.run(  # nosec B603
+                resolved(["taskkill", "/F", "/T", "/PID", str(proc.pid)]),
                 stdin=subprocess.DEVNULL,
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
@@ -280,8 +270,10 @@ class SubprocessRunner:
         payload = stdin.encode("utf-8") if stdin is not None else None
 
         try:
-            proc = subprocess.Popen(
-                list(cmd),
+            # An argument list without a shell; bosun or its user's config names the program.
+            # nosemgrep: python.lang.security.audit.dangerous-subprocess-use-audit.dangerous-subprocess-use-audit, python.lang.security.audit.dangerous-subprocess-use-audit
+            proc = subprocess.Popen(  # nosec B603
+                resolved(cmd),
                 # Closed stdin when nothing is being fed in. wsl.exe asks the
                 # user to press a key in some states; with stdin inherited that
                 # blocks until the timeout fires, so a prompt nobody can see
@@ -353,8 +345,10 @@ class SubprocessRunner:
         )
 
         try:
-            subprocess.Popen(
-                list(cmd),
+            # An argument list without a shell: bosun's own interpreter.
+            # nosemgrep: python.lang.security.audit.dangerous-subprocess-use-audit.dangerous-subprocess-use-audit, python.lang.security.audit.dangerous-subprocess-use-audit
+            subprocess.Popen(  # nosec B603
+                resolved(cmd),
                 creationflags=flags,
                 stdin=subprocess.DEVNULL,
                 stdout=subprocess.DEVNULL,
@@ -498,13 +492,15 @@ def command_line(parts: Sequence[str]) -> str:
     a backslash before a quote, or a quote inside an argument, changes where the
     boundaries fall.
     """
+    # Only builds a string, starts nothing.
+    # nosemgrep: python.lang.security.audit.dangerous-subprocess-use-audit.dangerous-subprocess-use-audit, python.lang.security.audit.dangerous-subprocess-use-audit
     return subprocess.list2cmdline(list(parts))
 
 
 def have(name: str) -> bool:
-    """True when ``name`` resolves on the host PATH."""
+    """True when ``name`` is a program the runner would find on the host."""
 
-    return shutil.which(name) is not None
+    return find_program(name) is not None
 
 
 @dataclass
@@ -732,14 +728,17 @@ class Wsl:
 
         owner_group = owner_group or "root"
 
-        tmp = f"/tmp/bosun_{os.getpid()}_{next(_tmp_counter)}"
-
         payload = base64.b64encode(content.encode("utf-8")).decode("ascii")
 
+        # /tmp is writable for every user of the distro. mktemp creates the file
+        # under a name nobody can prepare, and readable by root alone. The trap
+        # leaves the exit code as it is.
         script = (
-            f"echo {payload} | /usr/bin/base64 -d > {tmp} && "
-            f"/usr/bin/install -o {owner_user} -g {owner_group} -m {mode} {tmp} {path}; "
-            f"rc=$?; /bin/rm -f {tmp}; exit $rc"
+            "tmp=$(/usr/bin/mktemp) || exit\n"
+            "trap '/bin/rm -f -- \"$tmp\"' EXIT\n"
+            f'echo {payload} | /usr/bin/base64 -d > "$tmp" && '
+            f"/usr/bin/install -o {shlex.quote(owner_user)} -g {shlex.quote(owner_group)} "
+            f'-m {shlex.quote(mode)} -- "$tmp" {shlex.quote(path)}'
         )
 
         return self.sh(

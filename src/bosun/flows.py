@@ -90,7 +90,10 @@ def up(
     # has to be restarted before the user can reach the socket without root.
     if distro.ensure_in_group(wsl, user, spec.group, log):
         distro.restart(wsl, runner, log)
-        provision.wait_for_engine(wsl, spec, log)
+        # A dry run only printed the WSL restart, so there is nothing to wait for.
+        if not is_dry_run(runner) and not provision.wait_for_engine(wsl, spec, log):
+            log(f"{spec.name} did not answer after the WSL restart")
+            provision.restart_engine(wsl, spec, log)
 
     provision.verify(wsl, spec, log)
 
@@ -98,14 +101,15 @@ def up(
     # reach it: WSL's localhost relay misses listeners that came up during the
     # distro's own boot. Restarting the service once the distro is fully up is
     # what makes the relay notice — so check from the Windows side and repair.
+    reachable = True
     if cfg.expose != "unix" and not client.endpoint_reachable(cfg):
         log("endpoint not reachable from Windows yet; restarting the engine")
         provision.restart_engine(wsl, spec, log)
-        if not client.endpoint_reachable(cfg):
-            log(
-                f"warning: {cfg.endpoint} is still not reachable from Windows. "
-                f"The engine is running inside {name}; try 'wsl --shutdown' and re-run."
-            )
+        # A dry run only printed that restart, so looking again proves nothing.
+        reachable = is_dry_run(runner) or client.wait_for_endpoint(cfg)
+        if not reachable:
+            # The steps below are still useful once the relay works.
+            log(f"warning: {cfg.endpoint} is still not reachable from Windows")
 
     if client.ensure_cli(runner, cfg, spec, log):
         client.ensure_context(runner, cfg, spec, log, cert_dir)
@@ -131,6 +135,14 @@ def up(
             provision.apt_install(wsl, cfg, [keepalive_mod.KEEPALIVE_PACKAGE], log, check=False)
         # A dry run only showed that install, so looking again would not find it.
         keeper.enable(wsl, name, assume_dbus=needs_dbus and is_dry_run(runner))
+
+    if not reachable:
+        log("")
+        log(
+            f"Failed: Windows cannot reach {cfg.endpoint}, although {spec.name} is running "
+            f"inside {name}. Run 'wsl --shutdown', then 'bosun up' again."
+        )
+        return 1
 
     _summarise(cfg, spec, name, log)
     return 0

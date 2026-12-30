@@ -133,7 +133,8 @@ def run_checks(runner: Runner, cfg: Config, spec: EngineSpec) -> list[Check]:
         )
 
     cli = have(spec.host_cli)
-    checks.append(Check(f"{spec.host_cli} on the Windows PATH", cli, required=False))
+    detail = "" if cli else client.NEEDS_EXE
+    checks.append(Check(f"{spec.host_cli} on the Windows PATH", cli, detail, required=False))
 
     if cli and cfg.expose != "unix":
         ctx = runner.run(
