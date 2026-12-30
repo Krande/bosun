@@ -40,6 +40,10 @@ def up(
     name = distro.ensure_ready(runner, cfg, log)
     wsl = Wsl(runner, name)
 
+    # First, because the steps before configure_daemon already write files and
+    # restart WSL, for a run that could only fail.
+    provision.check_daemon_json(wsl, spec)
+
     user = distro.resolve_user(wsl, cfg, prompt=prompt)
     distro.ensure_user(wsl, user, log, prompt=prompt)
 

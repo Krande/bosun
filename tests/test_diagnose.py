@@ -60,6 +60,19 @@ def test_a_failed_read_does_not_stop_the_other_checks():
     assert not diagnose.healthy(checks)
 
 
+@pytest.mark.parametrize("expose", ["tcp", "unix"])
+def test_a_daemon_json_that_does_not_parse_fails_with_the_reason(expose):
+    cfg = resolve(overrides={"engine": {"expose": expose}})
+    healthy = names(diagnose.run_checks(healthy_machine(), cfg, DOCKER))
+    runner = healthy_machine().out("cat /etc/docker/daemon.json", '{"debug": true,}')
+    checks = diagnose.run_checks(runner, cfg, DOCKER)
+    assert names(checks) == healthy
+    assert not diagnose.healthy(checks)
+    check = next(c for c in checks if DOCKER.daemon_json in c.name)
+    assert not check.ok
+    assert "line 1 column" in check.detail
+
+
 def test_missing_group_membership_explains_the_restart():
     runner = healthy_machine(in_group=False)
     checks = diagnose.run_checks(runner, resolve(), DOCKER)
