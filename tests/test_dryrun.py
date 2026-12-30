@@ -132,6 +132,31 @@ def test_up_changes_nothing_under_dry_run():
             assert forbidden not in joined, f"dry run executed: {joined}"
 
 
+@pytest.mark.parametrize("in_group", [True, False], ids=["restart", "group-restart"])
+def test_dry_up_neither_waits_for_nor_fails_on_what_it_did_not_start(monkeypatch, in_group):
+    """The engine is down and the endpoint closed, and both restarts are only printed."""
+    unreachable(monkeypatch)
+    inner = healthy_machine(in_group=in_group).fail("docker info")
+    runner = dry(inner)
+    logs: list[str] = []
+
+    assert flows.up(runner, resolve(), logs.append, prompt=False) == 0
+
+    assert "Done." in logs
+    assert inner.count("docker info") == 1, "only the probe that decides on the restart"
+    assert provision.time.monotonic() == (0 if in_group else 3), "3s is the WSL restart's own"
+    assert runner.skipped
+    assert all(inner.read_flags)
+
+
+def test_dry_restart_does_not_wait_for_a_stray_daemon_it_left_running():
+    inner = FakeRunner().out("pgrep -x dockerd", "738\n")
+    logs: list[str] = []
+    provision.restart_engine(Wsl(dry(inner), "Ubuntu-24.04"), DOCKER, logs.append)
+    assert provision.time.monotonic() == 0
+    assert not any("SIGKILL" in line for line in logs)
+
+
 def test_shrink_changes_nothing_under_dry_run():
     """The destructive one: prune and diskpart both ran for real before."""
     inner = healthy_machine()
